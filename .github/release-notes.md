@@ -2,7 +2,7 @@
 
 Vue 前端逆向 + Web 安全测试工具（Chrome 扩展 + MCP 服务端，104 个工具）。本版合并工作区 4.9.49–4.9.51c 的改动，重点补强交互层与操作面。
 
-### 🆕 交互层大补全（V4.9.50）
+### ✨ 交互层大补全（V4.9.50）
 
 - **a11y 快照增强**：clickable 补全（cursor:pointer / onclick / shadow 卡片也有 ref，含同源 iframe）、`diff` 增量、`query` 检索，长页面不必整份重读
 - **动作后观察 `observe`**：点 / 输入 / 按键后一次返回文本变化、新请求、页面异常与 console error、URL 与 DOM 抖动，支持 `compact` / `full`
@@ -12,7 +12,7 @@ Vue 前端逆向 + Web 安全测试工具（Chrome 扩展 + MCP 服务端，104 
 - **会话与文件**：`export_storage_state` / `import_storage_state`（cookies + localStorage + sessionStorage）；`take_screenshot(file_path=...)` 落盘；`wait_for_selector` 支持 `visible | hidden | detached`
 - **`real_key` 扩充**：支持单个字母 / 数字；`wait_for_selector` / `scroll_page` / `real_hover(ref)` 支持 iframe
 
-### 🆕 工具面瘦身 + 新工具（V4.9.51）
+### 🧰 工具面瘦身 + 新工具（V4.9.51）
 
 - **`--caps=core,network,...` / `--slim`**（可选，默认全量兼容）：按分组裁剪工具面、压缩描述；实测全量降 18%、core 降 61%、core+slim 降 71%
 - **`SKILL.md`**：给 AI 的渐进式使用指南（快照→ref→动作→observe 工作流、场景速查、证据口径、已知限制）
