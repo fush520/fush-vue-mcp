@@ -58,6 +58,11 @@
         let set_cookie = cookie_accessor.set;
 
         Object.defineProperty(document, "cookie", {
+            // 审计修复：原实现没写 configurable → 实际落到 false。同页二次注入
+            // （global + host 双注册、或 HOOK_CONFIG_READY 重发）会抛
+            // TypeError: Cannot redefine property: cookie，Hook 半死；
+            // 也会让页面自身或别的扩展再也无法 defineProperty(cookie)。
+            configurable: true,
             get: function () {
                 return get_cookie.call(document);
             },

@@ -2854,12 +2854,40 @@ document.addEventListener('DOMContentLoaded', () => {
         const targetDomains = (curGroup && Array.isArray(curGroup.targetDomains) && curGroup.targetDomains.length > 0)
             ? curGroup.targetDomains : undefined;
 
-        chrome.runtime.sendMessage({
-            type: 'UPDATE_GLOBAL_HEADERS',
-            headers: enabledHeaders,
-            targetDomains,
-            groupId: currentHeadersGroupId
-        });
+        // ⚠️ 本轮审计 P1：原实现是**纯 fire-and-forget**（sendMessage 无回调）——
+        // 而 background 侧当时也是不 await 就回 success。两边合起来的效果是：
+        // 一条非法头名让 DNR 整批被拒（旧规则原样保留），用户界面毫无提示，
+        // 旧 Authorization 继续按旧作用域外发。现在 background 会 await 并如实回包，
+        // 这里必须把结果读出来：失败 → 报错；有被跳过的非法项 → 明确告知。
+        try {
+            chrome.runtime.sendMessage({
+                type: 'UPDATE_GLOBAL_HEADERS',
+                headers: enabledHeaders,
+                targetDomains,
+                groupId: currentHeadersGroupId
+            }, (res) => {
+                try {
+                    if (chrome.runtime.lastError) {
+                        showToast('请求头写入失败: ' + chrome.runtime.lastError.message);
+                        return;
+                    }
+                    if (!res) return;   // SW 未响应（正在唤醒等）——不谎报成功
+                    if (res.success === false) {
+                        showToast('请求头写入失败: ' + (res.error || '未知错误') + '（当前生效的仍是上一次的配置）');
+                        return;
+                    }
+                    const skipped = Array.isArray(res.skipped) ? res.skipped : [];
+                    if (skipped.length > 0) {
+                        // 部分成功也要说清楚：哪几条被剔除、为什么
+                        const names = skipped.map(s => s.name || '(空名)').join(', ');
+                        showToast(`已生效 ${res.applied != null ? res.applied : enabledHeaders.length} 条；`
+                            + `跳过 ${skipped.length} 条非法头（${names}）——原因：${skipped[0].reason}`);
+                    }
+                } catch (e) { /* 回调内异常不影响 UI */ }
+            });
+        } catch (e) {
+            showToast('请求头写入异常: ' + (e && e.message));
+        }
     }
     
     // 渲染标签组列表（标签式布局）

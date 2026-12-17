@@ -291,7 +291,10 @@
                     type: 'CRYPTO_DATA',
                     source: 'crypto-capture',
                     data: { events: batch, timestamp: lastReportTime },
-                    timestamp: lastReportTime
+                    timestamp: lastReportTime,
+                    // 本轮 P1：带 content script 的 per-load token → content 侧可判 trusted。
+                    // 不带/带错的会被标 unverified 或直接丢弃（见 content.js 的 UPLINK_TOKEN）。
+                    tk: (function () { try { return localStorage.getItem('__adb_uplink_tk__') || undefined; } catch (e) { return undefined; } })()
                 }, '*');
             } catch (e) { /* 忽略 */ }
         }, wait);
@@ -1382,6 +1385,21 @@
         },
         compute: compute
     };
+
+    // 审计修复（P1）：上面是直接赋值，`window.__ADB_CRYPTO__` 因而是**可枚举**的全局属性——
+    // 页内任意脚本 `Object.keys(window)` 就能发现并读取我们捕获的密钥/明文
+    //（含本应 non-extractable 的 WebCrypto key），同时一键指纹识别本扩展。
+    // 改成不可枚举：mcp-client 经 execute_script 按名字读取，不受 enumerable 影响。
+    try {
+        const _cryptoApi = window.__ADB_CRYPTO__;
+        delete window.__ADB_CRYPTO__;
+        Object.defineProperty(window, '__ADB_CRYPTO__', {
+            value: _cryptoApi,
+            enumerable: false,
+            configurable: false,
+            writable: false
+        });
+    } catch (_) { /* 环境不支持则维持原样，功能不受影响 */ }
 
     // ==================== 初始化（逐个兜底，失败可诊断） ====================
     try {

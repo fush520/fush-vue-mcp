@@ -56,14 +56,22 @@ export interface BatchEnableScriptsPayload {
 
 /** `CLICK_ELEMENT` → `clickElement()` */
 export interface ClickElementPayload {
-    selector?: string;
-    x?: number;
-    y?: number;
-    ref?: string;
-    dblClick?: boolean;
-    index?: number;
-    onDialog?: string;
-}
+  selector?: string;
+  x?: number;
+  y?: number;
+  ref?: string;
+  dblClick?: boolean;
+  index?: number;
+  onDialog?: string;
+  /** V4.9.51c：on_dialog=accept 且为 prompt 时填入的文本（省略=保留页面默认值；空串=清空后确认） */
+  dialogPromptText?: string;
+  /** V4.9.50：动作后观察（compact/full）——等 DOM 静默并返回 observed */
+  observe?: boolean | string;
+  /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
+  observeTimeout?: number;
+  /** V4.9.51：strict fail-closed——元素不可见/尺寸为 0/中心被遮挡时拒绝派发合成点击（返回 isError + strictBlocked） */
+  strict?: boolean;
+  }
 
 /** `DEBUG_CONTROL` → `debugControl()` */
 export interface DebugControlPayload {
@@ -106,6 +114,8 @@ export interface EnableEncryptionHooksPayload {
 export interface ExecuteScriptPayload {
     code?: string;
     world?: string;
+    /** V4.9.49：为 true 时回包带 executedOn（实际执行页面的 URL/readyState），供 execute_script 工具展示 */
+    withMeta?: boolean;
 }
 
 /** `GET_COOKIES` → `getCookies()` */
@@ -149,6 +159,11 @@ export interface FillInputPayload {
     selector?: string;
     value?: string;
     clear?: boolean;
+    /** V4.9.50：a11y 快照 ref（与 selector 二选一；先 trusted 点击聚焦再填值） */
+    ref?: string;
+    observe?: boolean | string;
+  /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
+  observeTimeout?: number;
 }
 
 /** `GET_CAPTURED_ENCRYPTION` → `getCapturedEncryption()` */
@@ -233,6 +248,7 @@ export interface GetPageInfoPayload {
 export interface GetSemanticDomPayload {
     filter?: string;
     limit?: number;
+    includeFrames?: boolean;
 }
 
 /** `GET_SENSITIVE_ALERTS` → `getSensitiveAlerts()` */
@@ -255,6 +271,13 @@ export interface GetVueRouterDataPayload {
 export interface GetWsFramesPayload {
     limit?: number;
     filter?: string;
+}
+
+/** `GET_HOOK_DATA` → `getHookData()`（本轮从 Unscoped 移入 Scoped：handler 按 tabId 过滤/清理） */
+export interface GetHookDataPayload {
+    scriptId?: string;
+    limit?: number;
+    clear?: boolean;
 }
 
 /** `HANDLE_DIALOG` → `handleDialog()` */
@@ -331,9 +354,14 @@ export interface TabManagePayload {
 
 /** `UPLOAD_FILE` → `uploadFile()`（V4.9.41：CDP DOM.setFileInputFiles 真实文件注入） */
 export interface UploadFilePayload {
-    selector?: string;
-    files?: string[] | string;
-}
+  selector?: string;
+  /** V4.9.51c：自定义上传按钮触发（与 selector 二选一） */
+  triggerSelector?: string;
+  triggerRef?: string;
+  /** V4.9.51c：触发模式等待文件选择器打开的毫秒数（默认 3000） */
+  wait?: number;
+  files?: string[] | string;
+  }
 
 /** `EMULATE` → `emulate()`（V4.9.41：视口/设备/UA/时区/地理位置/网络限速） */
 export interface EmulatePayload {
@@ -363,15 +391,23 @@ export interface ConsoleLogPayload {
 
 /** `REAL_CLICK` → `realClick()` */
 export interface RealClickPayload {
-    selector?: string;
-    x?: number;
-    y?: number;
-    ref?: string;
-    dblClick?: boolean;
-    wait?: number;
-    index?: number;
-    onDialog?: string;
-}
+  selector?: string;
+  x?: number;
+  y?: number;
+  ref?: string;
+  dblClick?: boolean;
+  wait?: number;
+  index?: number;
+  onDialog?: string;
+  /** V4.9.51c：on_dialog=accept 且为 prompt 时填入的文本（省略=保留页面默认值；空串=清空后确认） */
+  dialogPromptText?: string;
+  /** V4.9.50：动作后观察（compact/full）——等 DOM 静默并返回 observed */
+  observe?: boolean | string;
+  /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
+  observeTimeout?: number;
+  /** V4.9.51：strict fail-closed——目标隐藏/视口外/候选点全被遮挡时拒绝派发真实鼠标事件（返回 isError + strictBlocked） */
+  strict?: boolean;
+  }
 
 /** `REAL_DRAG` → `realDrag()`（V4.9.39：鼠标级拖拽，滑块验证码/rc-slider） */
 export interface RealDragPayload {
@@ -388,10 +424,15 @@ export interface RealDragPayload {
     easing?: string;
     jitter?: number;
     button?: string;
+    observe?: boolean | string;
+  /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
+  observeTimeout?: number;
     wait?: number;
     index?: number;
     holdBeforeReleaseMs?: number;
     onDialog?: string;
+    /** V4.9.51c：on_dialog=accept 且为 prompt 时填入的文本（省略=保留页面默认值；空串=清空后确认） */
+    dialogPromptText?: string;
 }
 
 /** `MOUSE_CONTROL` → `mouseControl()`（V4.9.39：低层鼠标原语，滑块分步调试） */
@@ -411,30 +452,44 @@ export interface MouseControlPayload {
 
 /** `REAL_HOVER` → `realHover()` */
 export interface RealHoverPayload {
-    selector?: string;
-    x?: number;
-    y?: number;
-    wait?: number;
-    index?: number;
-}
+  selector?: string;
+  x?: number;
+  y?: number;
+  wait?: number;
+  index?: number;
+  /** V4.9.51：a11y 快照 ref（与 selector/x+y 二选一；优先） */
+  ref?: string;
+  }
 
 /** `REAL_KEY` → `realKey()` */
 export interface RealKeyPayload {
-    key?: string;
-    selector?: string;
+  key?: string;
+  /** V4.9.51c：修饰键（Control/Ctrl、Shift、Alt、Meta/Command）——与 key 组合成可信快捷键 */
+  modifiers?: string[];
+  selector?: string;
+    /** V4.9.50：a11y 快照 ref（与 selector 二选一） */
+    ref?: string;
     wait?: number;
     index?: number;
+    observe?: boolean | string;
+  /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
+  observeTimeout?: number;
 }
 
 /** `REAL_TYPE` → `realType()` */
 export interface RealTypePayload {
     selector?: string;
+    /** V4.9.50：a11y 快照 ref（与 selector 二选一） */
+    ref?: string;
     text?: string;
     delay?: number;
     submit?: boolean;
     clear?: boolean;
     wait?: number;
     index?: number;
+    observe?: boolean | string;
+  /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
+  observeTimeout?: number;
 }
 
 /** `REFRESH_PAGE` → `refreshPage()` */
@@ -467,6 +522,15 @@ export interface StartSensitiveMonitorPayload {
 export interface TakeA11ySnapshotPayload {
     filter?: string;
     limit?: number;
+    /** V4.9.50：叠加 cursor-interactive/onclick/shadow 可点击元素（默认 true；只读扫描） */
+    includeClickable?: boolean;
+    clickableLimit?: number;
+    /** V4.9.50：相对同一标签页上一份快照做增量 diff（只回增删）；true 时不再回完整 tree */
+    diff?: boolean;
+    /** V4.9.50：按文本/正则检索（`/re/flags` 或子串），返回上下文 + 祖先路径 */
+    query?: string;
+    context?: number;
+    maxMatches?: number;
 }
 
 /** `TAKE_SCREENSHOT` → `takeScreenshot()` */
@@ -488,5 +552,51 @@ export interface WaitForSelectorPayload {
     text?: string;
     timeout?: number;
     visible?: boolean;
+    /** V4.9.50：visible / hidden / detached（text 模式下 hidden/detached = 等文本消失） */
+    state?: string;
 }
 
+/** `SELECT_OPTION` → `selectOption()`（V4.9.50：原生 select 按 value/label 选择） */
+export interface SelectOptionPayload {
+    selector?: string;
+    ref?: string;
+  value?: string;
+  label?: string;
+  /** V4.9.51c：多选（原生 <select multiple> / ARIA 多选）——按 value 列表选择；与 value/label 互斥 */
+  values?: string[];
+  /** V4.9.51c：多选——按显示文本列表选择；与 value/label 互斥 */
+  labels?: string[];
+  observe?: boolean | string;
+  /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
+  observeTimeout?: number;
+}
+
+/** `EXPORT_STORAGE_STATE` → `exportStorageState()`（V4.9.50：cookies + localStorage + sessionStorage） */
+export interface ExportStorageStatePayload {
+    includeSession?: boolean;
+    includeCookies?: boolean;
+}
+
+/** `IMPORT_STORAGE_STATE` → `importStorageState()`（V4.9.50：先清后恢复 + 可选刷新） */
+export interface ImportStorageStatePayload {
+    state?: any;
+    clear?: boolean;
+    reload?: boolean;
+}
+
+/** `EXPORT_HAR` → `exportHar()`（V4.9.51：HAR 1.2 导出；复用 getNetworkRequests 的 body 归并） */
+export interface ExportHarPayload {
+    filter?: string;
+    method?: string;
+    limit?: number;
+    includeBody?: boolean;
+    allTabs?: boolean;
+}
+
+/** `SCRIPT_JOB` → `scriptJob()`（V4.9.51：长任务 start/get/cancel；页面后台异步执行） */
+export interface ScriptJobPayload {
+    action?: string;
+    jobId?: string;
+    code?: string;
+    waitMs?: number;
+}

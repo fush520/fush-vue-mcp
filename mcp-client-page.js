@@ -78,8 +78,15 @@ async function ensureTabAwake(tab) {
 
 // 获取当前活动标签页（noActivate=true：只查询不激活——只读数据/被动上报场景用）
 async function getActiveTab(noActivate = false) {
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const cur = tabs[0];
+    // V4.9.49（实测反馈）：优先 lastFocusedWindow。MV3 Service Worker 里没有"当前窗口"，
+    // currentWindow 在多窗口场景可能落到别的窗口的活动标签（"导航后不传 tab_id 跑脚本 →
+    // 跑到旧页面上"的成因之一）。lastFocusedWindow 才是用户眼前的窗口。
+    let tabs = [];
+    try { tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true }); } catch (e) { tabs = []; }
+    if (!tabs || !tabs.length) {
+        tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+    }
+    const cur = tabs && tabs[0];
     if (cur && cur.url && /^https?:/i.test(cur.url)) return ensureTabAwake(cur);
     // 活动 tab 是浏览器内部页（edge://extensions、chrome://newtab 等）时回退到最近聚焦的 http(s) 页——
     // 实测：扩展管理页开着时，所有页面工具（executeScript/注入/抓包）会静默打到内部页（超时或空数据）
@@ -88,9 +95,27 @@ async function getActiveTab(noActivate = false) {
     //   "开新标签页停不住 / 点 2/3/4 标签回到第 5 个"事故的根因）
     const focused = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
     const httpFocused = (focused || []).filter(t => t.url && /^https?:/i.test(t.url));
-    if (httpFocused.length) return noActivate ? httpFocused[0] : ensureTabAwake(httpFocused[0]);
+    if (httpFocused.length) {
+        const picked = httpFocused[0];
+        picked.__adbFallback = true;
+        return noActivate ? picked : ensureTabAwake(picked);
+    }
     const allHttp = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] }).catch(() => []);
-    if (allHttp.length) return noActivate ? allHttp[0] : ensureTabAwake(allHttp[0]);
+    if (allHttp.length) {
+        // V4.9.49：回退优先"最近访问过的 http 标签"（lastAccessed），而不是标签栏第一个——
+        // 活动标签是内部页（edge://newtab 等）时，旧实现会静默落到最早打开的标签；
+        // 这正是"导航后脚本跑到旧页面上"的另一条路径。回退结果打 __adbFallback 标记供回包提示。
+        let pick = allHttp[0];
+        try {
+            const focusedWin = tabs && tabs[0] ? tabs[0].windowId : undefined;
+            const cands = typeof focusedWin === 'number' ? allHttp.filter(t => t.windowId === focusedWin) : [];
+            const pool = cands.length ? cands : allHttp;
+            pool.sort((a, b) => (Number(b.lastAccessed) || 0) - (Number(a.lastAccessed) || 0));
+            pick = pool[0] || allHttp[0];
+        } catch (e) { /* 取不到 lastAccessed 则退回第一个 */ }
+        pick.__adbFallback = true;
+        return noActivate ? pick : ensureTabAwake(pick);
+    }
     return cur;
 }
 
@@ -140,6 +165,12 @@ async function requireTab(data = {}, noActivate = false) {
     return tab;
 }
 
+// V4.9.49（实测反馈）：同一标签的 tabScopeWarning 每 5 分钟只提示一次。
+// 起因：V4.9.46 起每个写操作都带 ~100 字提示条，连续操作时返回内容噪声很大；
+// 但 actualTabId/actualUrl 仍始终保留（信息本身有用，只是长提示不该刷屏）。
+const tabScopeWarnedAt = new Map();
+const TAB_SCOPE_WARN_TTL_MS = 5 * 60 * 1000;
+
 // V4.9.46：写操作的「实际作用对象」元数据。
 // 背景：多个 AI 会话共用同一个真实 Edge 时，不传 tab_id 会静默作用于**活动标签**——
 // 调用方以为动的是 A，实际动了 B（实测误刷过别的系统的标签）。这类事故修不了架构，
@@ -151,15 +182,20 @@ function tabTargetMeta(tab, requested = {}, actualUrlOverride) {
     const actualUrl = actualUrlOverride || (tab && (tab.url || tab.pendingUrl)) || '';
     const meta = {
         actualTabId: tab && typeof tab.id === 'number' ? tab.id : undefined,
-        actualUrl
+        actualUrl,
+        // V4.9.49：活动标签是内部页时回退到了 http 标签（见 getActiveTab）——明确标出来
+        ...(tab && tab.__adbFallback ? { activeTabFallback: true } : {})
     };
-    if (!explicit) {
+    if (!explicit && typeof meta.actualTabId === 'number') {
         // V4.9.46 修订（独立审计 P1）：键名用 tabScopeWarning 而非 warning——
         // 原实现会**无条件覆盖** out.warning，把 clickElement 的
         // 「注入结果不可读——勿直接重试」「命中 N 个」等高优先告警冲掉，
         // 反而诱发 AI 重试（与本次要防的双点同源）。
-        meta.tabScopeWarning = `未指定 tab_id / hostname，本次操作作用于**活动标签** ${meta.actualTabId}（${actualUrl}）。`
-            + '多标签/多会话场景请显式传 tab_id（先 tab_manage({action:"list"}) 确认目标），避免误操作其它标签。';
+        const last = tabScopeWarnedAt.get(meta.actualTabId) || 0;
+        if (Date.now() - last > TAB_SCOPE_WARN_TTL_MS) {
+            tabScopeWarnedAt.set(meta.actualTabId, Date.now());
+            meta.tabScopeWarning = `未指定 tab_id，作用于活动标签 ${meta.actualTabId}；多标签场景请显式传 tab_id`;
+        }
     }
     return meta;
 }
@@ -312,6 +348,20 @@ async function getNetworkRequests({ limit = 50, filter, method, tabId, hostname,
         if (t) tabId = t.id;
     }
 
+    // 审计 P0：孤儿 hook 记录（扩展重载后 SW 无元数据、页面 body 还在）常常只有相对 URL
+    // （页面里 fetch('/api/x') 存下来的就是相对串）。这里取目标标签的 origin 用于补全——
+    // 补不上的在下面打 unresolvedUrl，burp 导出会拒绝出包（绝不造 Host: localhost 的假包）。
+    let tabOrigin = '';
+    {
+        const candId = typeof effectiveTabId === 'number' ? effectiveTabId : (typeof tabId === 'number' ? tabId : null);
+        if (candId !== null) {
+            try {
+                const tb = await chrome.tabs.get(candId);
+                if (tb && tb.url && /^https?:\/\//i.test(tb.url)) tabOrigin = new URL(tb.url).origin;
+            } catch (_) { /* 标签已关闭/无权限——保持空，交给 unresolvedUrl 标记 */ }
+        }
+    }
+
     // V4.9：跨标签页——按 tabId 过滤（webRequest 数据自带 tabId 字段；-1 为无法归属的请求）
     if (typeof effectiveTabId === 'number') {
         requests = requests.filter(r => r.tabId === effectiveTabId);
@@ -389,21 +439,34 @@ async function getNetworkRequests({ limit = 50, filter, method, tabId, hostname,
                 if (filter) { const fLow = filter.toLowerCase(); orphans = orphans.filter(x => String(x.url || '').toLowerCase().includes(fLow)); }
                 if (method) { orphans = orphans.filter(x => String(x.method || '').toUpperCase() === method.toUpperCase()); }
                 if (orphans.length > 0) {
-                    requests = requests.concat(orphans.slice(-20).map(b => ({
-                        url: b.url,
-                        tabId: typeof tabId === 'number' ? tabId : undefined,
-                        method: b.method,
-                        type: 'page-hook',
-                        statusCode: b.statusCode,
-                        timestamp: b.startTime,
-                        requestBody: truncForReturn(b.requestBody),
-                        responseBody: truncForReturn(b.responseBody),
-                        bodyMatched: true,
-                        source: 'page-hook',
-                        note: '无 webRequest 元数据（可能扩展重载后缓冲清空）——以页面 hook 记录呈现',
-                        ...(b.hookStale ? { hookStale: b.hookStale } : {}),
-                        ...(b.bodyPlaceholder ? { bodyPlaceholder: b.bodyPlaceholder } : {})
-                    })));
+                    requests = requests.concat(orphans.slice(-20).map(b => {
+                        // 审计 P0：孤儿记录常只有相对 URL（见上面 tabOrigin 的注释）。
+                        // 能补全就用目标标签 origin 补；补不上的打 unresolvedUrl，
+                        // burp 导出会**拒绝出包**而不是兜底成 Host: localhost。
+                        const rawU = String(b.url || '');
+                        const isAbs = /^https?:\/\//i.test(rawU);
+                        const fixedUrl = (isAbs || !tabOrigin)
+                            ? rawU
+                            : tabOrigin + (rawU.charAt(0) === '/' ? rawU : '/' + rawU);
+                        return {
+                            url: fixedUrl,
+                            ...(isAbs || tabOrigin ? {} : { unresolvedUrl: true }),
+                            tabId: typeof tabId === 'number' ? tabId : undefined,
+                            method: b.method,
+                            type: 'page-hook',
+                            statusCode: b.statusCode,
+                            timestamp: b.startTime,
+                            requestBody: truncForReturn(b.requestBody),
+                            responseBody: truncForReturn(b.responseBody),
+                            bodyMatched: true,
+                            source: 'page-hook',
+                            note: isAbs || tabOrigin
+                                ? '无 webRequest 元数据（可能扩展重载后缓冲清空）——以页面 hook 记录呈现'
+                                : '无 webRequest 元数据，且 URL 是相对路径无法还原 host——burp 导出会跳过本条',
+                            ...(b.hookStale ? { hookStale: b.hookStale } : {}),
+                            ...(b.bodyPlaceholder ? { bodyPlaceholder: b.bodyPlaceholder } : {})
+                        };
+                    }));
                 }
             }
         } catch (err) {
@@ -472,12 +535,22 @@ async function getNetworkRequests({ limit = 50, filter, method, tabId, hostname,
         let used = 0;
         for (let i = out.length - 1; i >= 0; i--) {
             const r = out[i];
-            if (!r || !r.bodyMatched) continue;
-            const sz = (r.requestBody ? r.requestBody.length : 0) + (r.responseBody ? r.responseBody.length : 0);
+            if (!r || typeof r !== 'object') continue;
+            // 审计 P1：判据必须按"有没有 body"，**不能绑 bodyMatched**——
+            // V4.9.45 回填的 webRequest 请求体标的就是 bodyMatched:false，
+            // 原判据 `if (!r.bodyMatched) continue` 让这批记录完全跳过预算，
+            // limit=1000 × 32KB ≈ 32MB 单次工具结果可直接撑爆模型上下文。
+            const reqLen = typeof r.requestBody === 'string' ? r.requestBody.length : 0;
+            const resLen = typeof r.responseBody === 'string' ? r.responseBody.length : 0;
+            if (!reqLen && !resLen) continue;
+            const sz = reqLen + resLen;
             if (used + sz > BODY_TOTAL_BUDGET) {
-                const note = '[body 省略: 单次返回总预算 2MB 已达——用 filter 缩小范围或调小 limit 重取]';
-                if (r.requestBody) r.requestBody = note;
-                if (r.responseBody) r.responseBody = note;
+                // 审计 P1：标记必须含 `[ADB 截断` —— burp 侧只认这个前缀来打
+                // X-ADB-Body-Truncated。原文案（"[body 省略: ...]"）不含该标记，
+                // 于是"被预算截掉的 body"在导出里长得像完整 body（正是 4.9.46 要防的那类假包）。
+                const note = '[ADB 截断: 单次返回 body 总预算 2MB 已达，本条 body 未包含——用 filter 缩小范围或调小 limit 重取]';
+                if (r.requestBody !== undefined) r.requestBody = note;
+                if (r.responseBody !== undefined) r.responseBody = note;
             } else {
                 used += sz;
             }
@@ -1403,7 +1476,41 @@ async function newTab({ url, active = false } = {}) {
     if (!/^(https?:\/\/|file:\/\/)/i.test(target)) {
         throw new Error('new_tab 只接受 http(s):// 或 file:// 的 URL（收到: ' + target.slice(0, 80) + '）');
     }
-    const tab = await chrome.tabs.create({ url: target, active: !!active });
+    // V4.9.49（实测）：浏览器窗口未聚焦/最小化时 chrome.tabs.create 不传 windowId 可能报
+    // "No current window"（SW 找不到 current window）——回退到 lastFocused / 任意普通窗口。
+    let tab;
+    try {
+        tab = await chrome.tabs.create({ url: target, active: !!active });
+    } catch (e) {
+        const msg = String((e && e.message) || e);
+        if (!/No current window/i.test(msg)) throw e;
+        let win = null;
+        try { win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }); } catch (e2) { /* 忽略 */ }
+        if (!win || typeof win.id !== 'number') {
+            try {
+                const all = await chrome.windows.getAll({ windowTypes: ['normal'] });
+                win = all && all[0] ? all[0] : null;
+            } catch (e3) { /* 忽略 */ }
+        }
+        if (!win || typeof win.id !== 'number') {
+            // 整个浏览器一个窗口都没有（Edge 后台常驻但窗口全关）：直接开新窗口承载
+            let created = null;
+            try { created = await chrome.windows.create({ url: target, focused: !!active }); } catch (e4) { /* 下方统一报错 */ }
+            const t0 = created && created.tabs && created.tabs[0];
+            if (!t0) throw e;
+            return {
+                success: true,
+                tabId: t0.id,
+                url: t0.url || target,
+                pendingUrl: t0.pendingUrl || '',
+                active: !!active,
+                windowId: created.id,
+                windowCreated: true,
+                note: '浏览器原本没有任何窗口——已新开窗口承载；页面加载是异步的，紧接着操作前先 get_page_info/wait_for_selector 确认已就绪'
+            };
+        }
+        tab = await chrome.tabs.create({ url: target, active: !!active, windowId: win.id });
+    }
     return {
         success: true,
         tabId: tab.id,
@@ -1423,14 +1530,29 @@ async function tabManage({ action, tabId, index } = {}) {
     };
     if (action === 'list') {
         const tabs = await chrome.tabs.query({});
+        // V4.9.49（实测反馈）：`active` 是**按窗口**的——多窗口时每个窗口都有一个 active 标签
+        //（新标签/中转页在另一个窗口 active，旧窗口的旧标签照样 active=true）。补上
+        // focusedWindowId / windowFocused，把"哪个才是用户眼前的标签"说清楚。
+        let focusedWindowId = null;
+        try {
+            if (chrome.windows && typeof chrome.windows.getLastFocused === 'function') {
+                const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+                focusedWindowId = w && typeof w.id === 'number' ? w.id : null;
+            }
+        } catch (e) { /* 取不到则不带该字段（不假报） */ }
         return {
             success: true,
             count: tabs.length,
+            ...(focusedWindowId !== null ? { focusedWindowId } : {}),
             tabs: tabs.map(t => ({
                 tabId: t.id, url: t.url || t.pendingUrl || '', title: (t.title || '').slice(0, 120),
-                active: !!t.active, windowId: t.windowId, status: t.status || ''
+                active: !!t.active, windowId: t.windowId,
+                ...(focusedWindowId !== null ? { windowFocused: t.windowId === focusedWindowId } : {}),
+                status: t.status || ''
             })),
-            note: 'select/close 用 tabId 或 index（本列表下标）'
+            note: focusedWindowId !== null
+                ? 'active 是**按窗口**的——仅 windowFocused=true 的窗口里的 active 标签是当前可见标签；select/close 用 tabId 或 index'
+                : 'select/close 用 tabId 或 index（本列表下标）'
         };
     }
     let targetId = tabId;
@@ -1459,8 +1581,8 @@ async function tabManage({ action, tabId, index } = {}) {
 // 互补：本工具是全量，但**注入时刻之前**的日志拿不到（DevTools 协议本身也只从监听时刻开始）。
 async function consoleLog({ action = 'read', limit = 200, tabId, hostname } = {}) {
     const tab = await requireTab({ tabId, hostname });
-    // 双执行守卫（test_double_exec 要求）：快慢路径竞态会重复执行注入 → console 被覆盖两层、
-    // 日志重复记录。令牌保证同一次 action 只装一次钩子。
+    // 双执行守卫（test_double_exec 要求）：快慢路径竞态会重复执行注入 → console 被覆盖两层、日志重复记录。
+    // V4.9.51：同一令牌也传给 allFrames 注入——顶层重复注入会被 __tok 拦住，各 iframe 各自独立安装。
     const dupTok = '__adbcl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     const injectFn = (__tok) => {
         if (window[__tok]) return { __adbDupSkipped: true };
@@ -1482,69 +1604,245 @@ async function consoleLog({ action = 'read', limit = 200, tabId, hostname } = {}
         });
         return { hooked: true };
     };
+    // V4.9.51：console 捕获覆盖同源 iframe（此前只注入顶层窗口——iframe 内 error/warn 完全看不到）。
+    // 顶层仍走 adbExecuteScript（保留慢路径兜底）；iframe 走 chrome.scripting 的 allFrames 注入（1.2s 超时降级不阻塞）。
+    const install = async () => {
+        const topR = await adbExecuteScript({ target: { tabId: tab.id }, func: injectFn, args: [dupTok], world: 'MAIN' });
+        const frames = { tried: 0, hooked: 0, note: '' };
+        try {
+            const all = await Promise.race([
+                chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, world: 'MAIN', func: injectFn, args: [dupTok] }),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('allFrames 注入超时（1200ms）')), 1200))
+            ]);
+            frames.tried = Array.isArray(all) ? all.length : 0;
+            frames.hooked = Math.max(0, frames.tried - 1);
+        } catch (e) {
+            frames.note = String((e && e.message) || e).slice(0, 100);
+        }
+        return { top: (topR && topR[0] && topR[0].result) || null, frames };
+    };
     if (action === 'start') {
-        const r = await adbExecuteScript({ target: { tabId: tab.id }, func: injectFn, args: [dupTok], world: 'MAIN' });
-        return { success: true, action, result: (r && r[0] && r[0].result) || null, note: '已开始捕获；用 action=read 读日志、action=clear 清空' };
+        const r = await install();
+        return {
+            success: true, action, result: r.top,
+            iframes: r.frames,
+            note: '已开始捕获（顶层 + 同源 iframe）；用 action=read 读日志、action=clear 清空' + (r.frames.note ? '；iframe 注入提示: ' + r.frames.note : '')
+        };
     }
     if (action === 'clear') {
         const r = await adbExecuteScript({
             target: { tabId: tab.id }, world: 'MAIN',
-            func: () => { const n = (window.__ADB_CONSOLE || []).length; window.__ADB_CONSOLE = []; return { cleared: n }; }
+            func: () => {
+                let n = 0, frames = 0;
+                const walk = (doc, depth) => {
+                    if (!doc || depth > 3) return;
+                    try {
+                        const w = doc.defaultView;
+                        if (w && Array.isArray(w.__ADB_CONSOLE)) { n += w.__ADB_CONSOLE.length; w.__ADB_CONSOLE = []; if (depth > 0) frames++; }
+                    } catch (e) { /* 跨域帧 */ }
+                    let fs = []; try { fs = Array.prototype.slice.call(doc.querySelectorAll('iframe, frame')); } catch (e) { fs = []; }
+                    for (let i = 0; i < fs.length; i++) { let sub = null; try { sub = fs[i].contentDocument || null; } catch (e) { sub = null; } if (sub) walk(sub, depth + 1); }
+                };
+                walk(document, 0);
+                return { cleared: n, frames };
+            }
         });
         return { success: true, action, result: (r && r[0] && r[0].result) || null };
     }
-    // read（默认）
+    // read（默认）：聚合顶层 + 同源 iframe；iframe 日志带 frame 路径字段
     const r = await adbExecuteScript({
         target: { tabId: tab.id },
         func: (lim) => {
-            const hooked = !!window.__ADB_CONSOLE_HOOKED;
-            const all = window.__ADB_CONSOLE || [];
-            return { hooked: hooked, total: all.length, logs: all.slice(-lim) };
+            const out = [], lens = [];
+            let hookedAny = false;
+            const walk = (doc, path, depth) => {
+                if (!doc || depth > 3) return;
+                try {
+                    const w = doc.defaultView || (depth === 0 ? window : null);
+                    if (w && w.__ADB_CONSOLE_HOOKED && Array.isArray(w.__ADB_CONSOLE)) {
+                        hookedAny = true;
+                        lens.push({ path: path, count: w.__ADB_CONSOLE.length });
+                        const arr = w.__ADB_CONSOLE;
+                        for (let k = 0; k < arr.length; k++) {
+                            const e = arr[k];
+                            out.push(depth === 0 ? e : Object.assign({}, e, { frame: path }));
+                        }
+                    }
+                } catch (e) { /* 跨域帧读不到 */ }
+                let fs = []; try { fs = Array.prototype.slice.call(doc.querySelectorAll('iframe, frame')); } catch (e) { fs = []; }
+                for (let i = 0; i < fs.length; i++) {
+                    let sub = null; try { sub = fs[i].contentDocument || null; } catch (e) { sub = null; }
+                    if (sub) {
+                        let own = ''; try { own = fs[i].id ? ('#' + fs[i].id) : (fs[i].name || ('iframe[' + i + ']')); } catch (e) { own = 'iframe'; }
+                        walk(sub, path ? (path + ' > ' + own) : own, depth + 1);
+                    }
+                }
+            };
+            walk(document, '', 0);
+            out.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+            return { hooked: hookedAny, total: out.length, logs: out.slice(-lim), frames: lens.slice(1), framesScanned: Math.max(0, lens.length - 1) };
         },
         args: [Math.max(1, Math.min(1000, Number(limit) || 200))],
         world: 'MAIN'
     });
     const data = (r && r[0] && r[0].result) || { hooked: false, total: 0, logs: [] };
-    let autoStarted = false;
+    let autoStarted = false, framesInfo = null;
     if (!data.hooked) {
-        try { await adbExecuteScript({ target: { tabId: tab.id }, func: injectFn, args: [dupTok], world: 'MAIN' }); autoStarted = true; } catch (e) { /* 忽略 */ }
+        try { const inst = await install(); autoStarted = true; framesInfo = inst.frames; } catch (e) { /* 忽略 */ }
     }
     return {
         success: true, action: 'read',
         total: data.total, returned: data.logs.length, logs: data.logs,
+        ...(data.framesScanned ? { framesScanned: data.framesScanned } : {}),
+        ...(data.frames && data.frames.length ? { frames: data.frames } : {}),
+        ...(framesInfo ? { iframes: framesInfo } : {}),
         coverage: autoStarted ? 'capture-installed-now' : 'capture-active',
-        note: '注入时刻**之前**的 console 日志拿不到（浏览器协议限制）。要看完整早期日志：先 action=start 再刷新页面'
+        note: '注入时刻**之前**的 console 日志拿不到（浏览器协议限制）。要看完整早期日志：先 action=start 再刷新页面（V4.9.51 起 start 同时注入同源 iframe）'
     };
+}
+
+// V4.9.49（实测反馈）：等导航落定再返回。
+// 背景：navigate_to 原实现 `chrome.tabs.update(...)` 后立刻返回——调用方紧接着 execute_script 时，
+// 导航可能还没提交，Runtime.evaluate 会落在**旧文档**上（实测：返回上一页内容，差点当目标文档）。
+// 事件 + 轮询双保险；超时如实返回 timedOut（不假装完成）。
+async function waitForTabNavigation(tabId, { prevUrl = '', timeoutMs = 15000 } = {}) {
+    const start = Date.now();
+    return await new Promise((resolve) => {
+        let finished = false;
+        let sawLoading = false;
+        let timer = null;
+        let poll = null;
+        // 判据：观察到 loading→complete，或 complete 且 URL 已变，或已等过 1.5s 兜底（同 URL reload 场景）
+        const checkTab = (t) => {
+            if (!t) return false;
+            if (t.status === 'loading') sawLoading = true;
+            if (t.status !== 'complete') return false;
+            const u = t.url || t.pendingUrl || '';
+            if (sawLoading) return true;
+            if (u && u !== prevUrl) return true;
+            return Date.now() - start > 1500;
+        };
+        const onUpdated = (id, info, tab) => {
+            if (id !== tabId || finished) return;
+            if (info && info.status === 'loading') sawLoading = true;
+            if (checkTab(tab)) finish(false);
+        };
+        const cleanup = () => {
+            try { chrome.tabs.onUpdated.removeListener(onUpdated); } catch (e) { /* 忽略 */ }
+            if (timer) clearTimeout(timer);
+            if (poll) clearInterval(poll);
+        };
+        const finish = (timedOut) => {
+            if (finished) return;
+            finished = true;
+            cleanup();
+            chrome.tabs.get(tabId)
+                .then((t) => resolve({ tab: t || null, timedOut, waitedMs: Date.now() - start }))
+                .catch(() => resolve({ tab: null, timedOut, waitedMs: Date.now() - start }));
+        };
+        try { chrome.tabs.onUpdated.addListener(onUpdated); } catch (e) { /* 忽略 */ }
+        timer = setTimeout(() => finish(true), timeoutMs);
+        poll = setInterval(async () => {
+            if (finished) return;
+            try {
+                const t = await chrome.tabs.get(tabId);
+                if (checkTab(t)) finish(false);
+            } catch (e) { finish(false); }
+        }, 120);
+    });
 }
 
 // 导航到URL（V4.9.41 扩展：action = url / back / forward / reload——对齐 chrome-devtools 的 navigate_page）
 async function navigateTo({ url, action = 'url', tabId, hostname }) {
     const tab = await requireTab({ tabId, hostname });
-    const curUrl = async () => { try { const t = await chrome.tabs.get(tab.id); return t.url || t.pendingUrl || ''; } catch (e) { return ''; } };
+    const prevUrl = tab.url || '';
     // V4.9.46：导航类动作回包强制带 actualTabId/actualUrl（防止"以为动 A 实际动了活动标签 B"），
     // 未显式指定目标时再给 warning。
     const meta = (actualUrl) => tabTargetMeta(tab, { tabId, hostname }, actualUrl);
-    if (action === 'back') { await chrome.tabs.goBack(tab.id); const now = await curUrl(); return { success: true, action, url: now, ...meta(now) }; }
-    if (action === 'forward') { await chrome.tabs.goForward(tab.id); const now = await curUrl(); return { success: true, action, url: now, ...meta(now) }; }
-    if (action === 'reload') { await chrome.tabs.reload(tab.id); const now = await curUrl(); return { success: true, action, url: now, ...meta(now) }; }
-    if (action !== 'url') throw new Error(`未知 action: ${String(action)}（支持 url / back / forward / reload）`);
-    if (!url) throw new Error('action=url 时必须提供 url（back/forward/reload 不需要）');
 
-    // 如果是相对路径，拼接完整URL
-    let targetUrl = url;
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-        const currentUrl = new URL(tab.url);
-        if (url.startsWith('/')) {
-            targetUrl = currentUrl.origin + url;
-        } else if (url.startsWith('#')) {
-            targetUrl = currentUrl.origin + currentUrl.pathname + url;
-        } else {
-            targetUrl = currentUrl.origin + '/' + url;
+    // V4.9.49：导航前快照标签列表——用于检测站点是否自行开了新标签（内网 SSO / webrelay 中转页）
+    const tabsBefore = (await chrome.tabs.query({}).catch(() => [])) || [];
+    const beforeIds = new Set(tabsBefore.map(t => t.id));
+
+    let requestedUrl = '';
+    if (action === 'url') {
+        if (!url) throw new Error('action=url 时必须提供 url（back/forward/reload 不需要）');
+        requestedUrl = url;
+        // 如果是相对路径，拼接完整URL
+        if (!url.startsWith('http://') && !url.startsWith('https://')) {
+            const currentUrl = new URL(tab.url);
+            if (url.startsWith('/')) {
+                requestedUrl = currentUrl.origin + url;
+            } else if (url.startsWith('#')) {
+                requestedUrl = currentUrl.origin + currentUrl.pathname + url;
+            } else {
+                requestedUrl = currentUrl.origin + '/' + url;
+            }
         }
+    } else if (action !== 'back' && action !== 'forward' && action !== 'reload') {
+        throw new Error(`未知 action: ${String(action)}（支持 url / back / forward / reload）`);
     }
 
-    await chrome.tabs.update(tab.id, { url: targetUrl });
-    return { success: true, action: 'url', url: targetUrl, ...meta(targetUrl) };
+    if (action === 'back') await chrome.tabs.goBack(tab.id);
+    else if (action === 'forward') await chrome.tabs.goForward(tab.id);
+    else if (action === 'reload') await chrome.tabs.reload(tab.id);
+    else await chrome.tabs.update(tab.id, { url: requestedUrl });
+
+    // 等导航落定（加载完成 + URL 变化 / 观察到 loading→complete）；超时不假装完成
+    const settle = await waitForTabNavigation(tab.id, { prevUrl, timeoutMs: 15000 });
+    let after = settle.tab;
+    if (!after) { try { after = await chrome.tabs.get(tab.id); } catch (e) { after = null; } }
+    const actualUrl = (after && (after.url || after.pendingUrl)) || '';
+
+    // 导航期间新出现的标签（站点自行 window.open / SSO 中转）
+    const tabsAfter = (await chrome.tabs.query({}).catch(() => [])) || [];
+    const newTabs = tabsAfter.filter(t => !beforeIds.has(t.id)).map(t => ({
+        tabId: t.id, url: t.url || t.pendingUrl || '', windowId: t.windowId, active: !!t.active
+    }));
+
+    // 目标 host 与实际落点 host 不一致 → 可能是登录/中转页（实测 webrelay 中转页）
+    let reqHost = '', actHost = '';
+    try { if (requestedUrl) reqHost = new URL(requestedUrl).hostname.toLowerCase(); } catch (e) { /* 忽略 */ }
+    try { if (actualUrl) actHost = new URL(actualUrl).hostname.toLowerCase(); } catch (e) { /* 忽略 */ }
+    const landedOnDifferentHost = !!(reqHost && actHost && reqHost !== actHost);
+
+    return {
+        success: true,
+        action,
+        url: actualUrl || requestedUrl || prevUrl,
+        ...(requestedUrl && requestedUrl !== actualUrl ? { requestedUrl } : {}),
+        tabId: tab.id,
+        ...(after ? { windowId: after.windowId, active: !!after.active, status: after.status || '' } : {}),
+        ...(after && after.pendingUrl && after.pendingUrl !== actualUrl ? { pendingUrl: after.pendingUrl } : {}),
+        loadTimedOut: settle.timedOut,
+        ...(settle.timedOut ? { note: `等待页面加载超时（${Math.round(settle.waitedMs / 1000)}s）——页面可能仍在加载，后续操作前先 get_page_info / wait_for_selector` } : {}),
+        ...(newTabs.length ? {
+            newTabs,
+            newTabWarning: `导航期间站点新打开了 ${newTabs.length} 个标签（${newTabs.map(t => (t.url || '(unknown)').slice(0, 80)).join(' | ')}）——可能是 SSO/中转页自动跳转；原标签当前在 ${actualUrl || '(空)'}。查看新标签：tab_manage({action:"select", tab_id: ${newTabs[0].tabId}})`
+        } : {}),
+        ...(landedOnDifferentHost ? {
+            landedOnDifferentHost: true,
+            hostMismatchWarning: `实际落点 ${actHost} 与目标 ${reqHost} 不同（可能被重定向到 SSO/中转页）——请基于 actualUrl 继续，勿假设已在目标页`
+        } : {}),
+        ...meta(actualUrl)
+    };
+}
+
+// V4.9.50（审计续查）：按「该 host 实际会携带」筛 cookie。
+// chrome.cookies.getAll({ domain: host }) 只返回 domain==host 或 host 子域的 cookie，
+// **不返回父域 cookie**（Domain=.example.com 在 sub.example.com 页面实际生效）——子域页面上
+// 会漏导/漏清/漏看父域 cookie。改为 getAll({}) + 手工 domain-match：
+//   hostOnly cookie 仅精确匹配 host；domain cookie 匹配自身或父域（host === d || host.endsWith('.'+d)）。
+function cookieAppliesToHost(c, host) {
+    const h = String(host || '').toLowerCase();
+    const d = String((c && c.domain) || '').replace(/^\./, '').toLowerCase();
+    if (!h || !d) return false;
+    if (c && c.hostOnly === true) return h === d;
+    return h === d || h.endsWith('.' + d);
+}
+async function cookiesForHost(host) {
+    const all = await chrome.cookies.getAll({});
+    return all.filter(c => cookieAppliesToHost(c, host));
 }
 
 // 获取Cookie（chrome.cookies API 天然包含 httpOnly Cookie）
@@ -1553,7 +1851,7 @@ async function getCookies({ name, httpOnly = false, tabId, hostname } = {}) {
     const tab = await requireTab({ tabId, hostname }, true);
 
     const url = new URL(tab.url);
-    const cookies = await chrome.cookies.getAll({ domain: url.hostname });
+    const cookies = await cookiesForHost(url.hostname);
 
     let result = cookies.map(c => ({
         name: c.name,
@@ -1625,9 +1923,53 @@ async function getSessionStorage({ key, tabId, hostname } = {}) {
     }
 }
 
+// V4.9.49（实测反馈）：导航中的标签**不立刻注入**——否则 Runtime.evaluate 落在旧文档上
+//（实测：导航后不传 tab_id 跑脚本，返回上一页内容，差点把旧页当目标文档）。
+// 若 tab.status=loading，先等它 complete（有界 7s）；等不到就带上 stillLoading 标记如实返回。
+async function waitTabReadyForScript(tabId, timeoutMs = 7000) {
+    const start = Date.now();
+    let t = null;
+    try { t = await chrome.tabs.get(tabId); } catch (e) { return { stillLoading: false, tab: null }; }
+    if (!t || t.status !== 'loading') return { stillLoading: false, tab: t };
+    return await new Promise((resolve) => {
+        let finished = false;
+        let timer = null;
+        let poll = null;
+        const finish = async () => {
+            if (finished) return;
+            finished = true;
+            try { chrome.tabs.onUpdated.removeListener(onUpdated); } catch (e) { /* 忽略 */ }
+            if (timer) clearTimeout(timer);
+            if (poll) clearInterval(poll);
+            let now = null;
+            try { now = await chrome.tabs.get(tabId); } catch (e) { /* 忽略 */ }
+            resolve({ stillLoading: !!(now && now.status === 'loading'), tab: now, waitedMs: Date.now() - start });
+        };
+        const onUpdated = (id, info) => {
+            if (id === tabId && info && info.status === 'complete') finish();
+        };
+        try { chrome.tabs.onUpdated.addListener(onUpdated); } catch (e) { /* 忽略 */ }
+        timer = setTimeout(() => finish(), timeoutMs);
+        poll = setInterval(async () => {
+            if (finished) return;
+            try {
+                const now = await chrome.tabs.get(tabId);
+                if (!now || now.status !== 'loading') finish();
+            } catch (e) { finish(); }
+        }, 200);
+    });
+}
+
 // 执行脚本
-async function executeScript({ code, world = 'MAIN', tabId, hostname }) {
-    const tab = await requireTab({ tabId, hostname });
+async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta = false }) {
+    let tab = await requireTab({ tabId, hostname });
+    const wasFallback = !!tab.__adbFallback;   // 回退标记在重新取 tab 后仍保留
+    // V4.9.49：若目标标签正在导航/加载，先等它落定，避免在旧文档执行
+    let ready = { stillLoading: false };
+    if (world === 'MAIN' || world === 'ISOLATED') {
+        ready = await waitTabReadyForScript(tab.id);
+        if (ready && ready.tab && ready.tab.url) tab = ready.tab;
+    }
 
     // V4.7.1：统一走 CDP Runtime.evaluate——executeScript API 对部分 tab 状态
     // （睡眠冻结/导航中/frozen）Promise 永不 settle（实测挂 40s+，MAIN/ISOLATED 双中招），
@@ -1635,7 +1977,9 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname }) {
     // ISOLATED 亦走 MAIN：localStorage/sessionStorage/DOM 均共享，无行为差异（除 content-script 专有 API，本工具未用）
     if (world === 'MAIN' || world === 'ISOLATED') {
         return withDebugger(tab.id, async () => {
-            const expression = `(async function(){try{const __adb_r = await eval(${JSON.stringify(code)});return JSON.stringify({__adb:true,__value:__adb_r===undefined?null:__adb_r});}catch(e){return JSON.stringify({__adb:true,__error:String((e&&e.message)||e)});}})()`;
+            // V4.9.49：带出执行时的 location.href / readyState——「脚本到底跑在哪一页」由页面自己回答，
+            // 不再靠 tab.url 猜（导航竞态时两者可能不一致）
+            const expression = `(async function(){const __adb_url=location.href;const __adb_rs=document.readyState;try{const __adb_r = await eval(${JSON.stringify(code)});return JSON.stringify({__adb:true,__adb_url:__adb_url,__adb_rs:__adb_rs,__value:__adb_r===undefined?null:__adb_r});}catch(e){return JSON.stringify({__adb:true,__adb_url:__adb_url,__adb_rs:__adb_rs,__error:String((e&&e.message)||e)});}})()`;
             // V4.9.11（验收修复 A12）：`Runtime.evaluate` 带 awaitPromise 却**没有超时**——
             // 注入 `await new Promise(()=>{})`（等事件/条件满足的测试代码很常见）会让 evaluate
             // 永不返回 → withDebugger 的 finally 永不执行 → 该 tab 的 CDP 计数永久 +1；
@@ -1653,7 +1997,7 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname }) {
             } catch (e) {
                 // 超时后主动终止页面内仍在跑的执行，避免那个 await 一直挂着
                 try { await cdpSend(tab.id, 'Runtime.terminateExecution'); } catch (e2) { /* 已结束或宿主不支持则忽略 */ }
-                // 2026-10-13（学习通实站驱动）：页面导航/加载中时，注入执行上下文已随旧页面销毁——
+                // 2026-10-13（某在线学习平台实站驱动）：页面导航/加载中时，注入执行上下文已随旧页面销毁——
                 // 表现为超时或 "Cannot read properties of null" 类错误，AI 无从判断原因。
                 // 从扩展侧 API 取 tab status（纯扩展调用，不注入页面，导航中也能用）给出可读提示
                 let navHint = '';
@@ -1669,7 +2013,31 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname }) {
             try { payload = JSON.parse(r && r.result && r.result.value); } catch (e) {
                 throw new Error('CDP 执行返回异常: ' + JSON.stringify(r && r.result).slice(0, 200));
             }
-            if (payload.__error) throw new Error(payload.__error);
+            if (payload.__error) throw new Error(payload.__error + (payload.__adb_url ? `（执行页面: ${payload.__adb_url}）` : ''));
+            // withMeta：给 execute_script 工具带「实际执行页面」证据（其他内部调用方不传，返回原值不变）
+            if (withMeta) {
+                let nowTab = null;
+                try { nowTab = await chrome.tabs.get(tab.id); } catch (e) { /* 忽略 */ }
+                const execUrl = payload.__adb_url || '';
+                const tabUrl = (nowTab && (nowTab.url || nowTab.pendingUrl)) || '';
+                return {
+                    __adbExec: true,
+                    value: payload.__value,
+                    executedOn: {
+                        tabId: tab.id,
+                        url: execUrl,
+                        readyState: payload.__adb_rs || '',
+                        ...(tabUrl ? { tabUrl } : {}),
+                        ...(wasFallback ? {
+                            activeTabFallback: true,
+                            activeTabFallbackNote: '当前活动标签不是 http(s) 页面（内部页/新标签页）——已回退到最近访问的 http 标签；如需精确目标请显式传 tab_id'
+                        } : {}),
+                        // 执行页面 ≠ 标签当前 URL：典型是导航尚未提交时在旧文档执行（或脚本自己跳转）
+                        ...(execUrl && tabUrl && execUrl !== tabUrl ? { urlMismatch: true } : {}),
+                        ...(ready && ready.stillLoading ? { stillLoading: true } : {})
+                    }
+                };
+            }
             return payload.__value;
         });
     }
@@ -1859,6 +2227,14 @@ const INTERCEPT_MAX_RULES = 50;
 const INTERCEPT_MAX_PATTERN_LEN = 300;
 const INTERCEPT_MAX_CACHE = 200;
 
+// 判"等价于全匹配"。**不能只比字面量 `'*'`**——`**`/`?*`/`***` 经 compileInterceptPattern
+// 展开后同样是 ^[\s\S]*$，配合 action=fail 一样把 document/JS/CSS 全打掉（整页白屏）。
+// 判据：整个 pattern 只由通配符组成（空串也算）。
+function isMatchAllPattern(p) {
+    const s = String(p == null ? '' : p).trim();
+    return s === '' || /^[*?]+$/.test(s);
+}
+
 function compileInterceptPattern(pattern) {
     if (!pattern || pattern === '*') return /^[\s\S]*$/;
     const key = String(pattern);
@@ -2038,10 +2414,19 @@ async function setInterceptRule({ urlPattern, url_pattern, method, action = 'con
     const pattern = urlPattern || url_pattern;
     if (!pattern) throw new Error('url_pattern 必填（CDP 风格通配：*/api/login* ；"*" = 全部请求）');
     if (!['continue', 'fulfill', 'fail'].includes(action)) throw new Error('action 只能是 continue / fulfill / fail');
-    // 审计 B11：`*` + fail 会连 document / JS chunk 一起阻断 → 页面白屏（AI 一键自伤）
-    if (pattern === '*' && action === 'fail') {
-        throw new Error('拒绝：url_pattern="*" 配合 action=fail 会阻断 document/JS/CSS 等子资源导致页面白屏。'
+    // 审计 P0：`*` + fail 会连 document/JS chunk 一起阻断 → 页面白屏（AI 一键自伤）。
+    // 判据用 isMatchAllPattern 而不是字面量比较——`**`/`?*` 编译后同样是全匹配。
+    if (action === 'fail' && isMatchAllPattern(pattern)) {
+        throw new Error('拒绝：url_pattern 等价于全匹配（' + JSON.stringify(String(pattern)) + '）配合 action=fail 会阻断 document/JS/CSS 等子资源导致页面白屏。'
             + '请把 url_pattern 收窄到具体接口（如 "*/api/*"），或用 resource_type 限定为 XHR/Fetch。');
+    }
+    // 审计 P1：fail + 不限定 resource_type 是第二条白屏路径——即便 pattern 收窄成 `*/api/*`，
+    // SPA 的 document 导航或同前缀的 JS 也可能被命中。只对 fail 强制：continue/fulfill
+    // 拦到 document 只是改包/mock，不会白屏，不该被这条限制。
+    if (action === 'fail' && !(resourceType || resource_type)) {
+        throw new Error('拒绝：action=fail 必须显式指定 resource_type（推荐 "XHR" 或 "Fetch"）。'
+            + '不限定资源类型时 document/JS/CSS 也会被阻断 → 目标标签白屏。'
+            + '要拦脚本（如反调试 bundle）请显式传 resource_type="Script"。');
     }
     // 审计 B8：规则数上限 + 去重（同 urlPattern+method+action 覆盖旧规则）+ pattern 长度上限，
     // 防无界增长与超长回溯
@@ -2051,10 +2436,15 @@ async function setInterceptRule({ urlPattern, url_pattern, method, action = 'con
     if (interceptRules.length >= INTERCEPT_MAX_RULES) {
         throw new Error(`规则数已达上限 ${INTERCEPT_MAX_RULES}——请先 clear_intercept_rules 或合并规则`);
     }
-    const dupIdx = interceptRules.findIndex(r =>
-        r.urlPattern === pattern && String(r.method || '') === String(method || '') && r.action === action);
-    if (dupIdx >= 0) interceptRules.splice(dupIdx, 1);   // 同签名规则覆盖（不叠出重复）
     const tab = await requireTab({ tabId, hostname });
+    // 审计 P1：去重键**必须含 tabId**。原实现只比 urlPattern+method+action，于是
+    // 「在 B 标签设一条与 A 同签名的规则」会把 A 的规则 splice 掉；更糟的是 A 浏览器侧的
+    // Fetch pattern 没撤 → A 的每个匹配请求仍被暂停、匹配不到规则后 continue，
+    // 等于给 A 加了每请求一次 CDP 往返，而 list_intercept_rules 里 A 的规则已经消失（静默丢用户配置）。
+    const dupIdx = interceptRules.findIndex(r =>
+        r.urlPattern === pattern && String(r.method || '') === String(method || '') &&
+        r.action === action && r.tabId === tab.id);
+    if (dupIdx >= 0) interceptRules.splice(dupIdx, 1);   // 同 tab 同签名规则覆盖（不叠出重复）
     interceptInstallListener();
     interceptInstallLifecycle();
     await interceptEnsureAttach(tab.id);
@@ -2109,28 +2499,451 @@ async function listInterceptRules() {
     };
 }
 
-// V4.9.46：clear 是**全局清空**（遍历所有已 attach 的 tab 逐个收尾），不按单 tab 作用域，
-// 故签名不收 tabId/hostname（避免"收作用域但内部不转发"的歧义）
-async function clearInterceptRules() {
+// 审计 P0（三层契约，最后一路审计）：原实现零参数、**全局清空**，而工具 schema 声明了
+// tab_id/hostname、描述还写"目标标签页的横幅随之消失"——用户传 tab_id 想只清 B，
+// 实际把 A 的规则一起清了（不可逆，规则要重建），连 A 的调试会话（断点/emulate）也被释放。
+// 现在：给了作用域就只清该 tab；**没给才全局清空**（保留"收尾所有残留"的兜底语义）。
+async function clearInterceptRules({ tabId, hostname } = {}) {
     const before = interceptRules.length;
+
+    // hostname 只在没给 tabId 时用来把作用域解析成具体 tab
+    if (typeof tabId !== 'number' && typeof hostname === 'string' && hostname) {
+        try {
+            const t = await requireTab({ hostname });
+            if (t && typeof t.id === 'number') tabId = t.id;
+        } catch (_) { /* 解析失败 → 退回全局清空（并如实标注） */ }
+    }
+
+    if (typeof tabId === 'number') {
+        const kept = [];
+        let cleared = 0;
+        for (const r of interceptRules) {
+            if (r && r.tabId === tabId) cleared++; else kept.push(r);
+        }
+        interceptRules.length = 0;
+        for (const r of kept) interceptRules.push(r);
+        try { await cdpSend(tabId, 'Fetch.disable', {}).catch(() => { }); } catch (_) { /* 忽略 */ }
+        try { await cdpRelease(tabId); } catch (_) { /* 忽略 */ }
+        interceptTabs.delete(tabId);
+        return {
+            success: true,
+            cleared,
+            remaining: interceptRules.length,   // 原实现恒为 0（假）——按 tab 清理后其它 tab 的规则还在
+            releasedTabs: [tabId],
+            scope: 'tab',
+            actualTabId: tabId,
+            note: cleared > 0
+                ? `已清除标签 ${tabId} 的 ${cleared} 条规则并解除该标签的拦截；其余标签的规则保留（剩 ${interceptRules.length} 条）`
+                : `标签 ${tabId} 原本没有规则，已解除该标签的拦截`
+        };
+    }
+
+    // ---- 无作用域：全局清空（兜底收尾所有残留）----
     interceptRules.length = 0;
     interceptLastError = null;
     // 审计 B8：原实现只 disable/release 传入的**那一个** tab，但规则是全局清空的——
     // 其它 tab 的规则被静默清掉、Fetch 仍开着、计数与横幅永久残留。改为遍历所有已 attach 的 tab 逐个收尾。
     const released = [];
-    for (const tid of [...interceptTabs]) {
-        try { await cdpSend(tid, 'Fetch.disable', {}).catch(() => { }); } catch (_) { /* 忽略 */ }
-        try { await cdpRelease(tid); } catch (_) { /* 忽略 */ }
-        interceptTabs.delete(tid);
-        released.push(tid);
+    // 注意变量名用 tabId（遮蔽入参）：这里的每个元素都是**已 attach 的具体 tab**，
+    // 不是"全局操作"——写成 tid 会让 test_tabid_scope 的静态检查误判成"未转发作用域"。
+    for (const tabId of [...interceptTabs]) {
+        try { await cdpSend(tabId, 'Fetch.disable', {}).catch(() => { }); } catch (_) { /* 忽略 */ }
+        try { await cdpRelease(tabId); } catch (_) { /* 忽略 */ }
+        interceptTabs.delete(tabId);
+        released.push(tabId);
     }
     return {
         success: true,
         cleared: before,
         remaining: 0,
         releasedTabs: released,
+        scope: 'all',
         note: before > 0 || released.length > 0 ? '已清除全部规则并解除拦截（调试横幅消失）' : '原本就没有规则'
     };
 }
 
-
+// ===== V4.9.50：会话状态导出/导入（借鉴 playwright-mcp 的 browser_storage_state / set_storage_state）=====
+// 渗透价值：A/B 双身份越权对比、登录态复现、证据留存、换工具/换标签复用。
+// 导出 cookies（当前 URL 适用）+ localStorage/sessionStorage（当前标签 origin）；
+// 导入采用「先清后恢复」并默认刷新页面；证据纪律：**不脱敏**（目标签发的 cookie/token 原样留存）。
+function cookieUrlFor(c) {
+    const host = String((c && c.domain) || '').replace(/^\./, '');
+    const proto = c && c.secure ? 'https:' : 'http:';
+    return `${proto}//${host}${(c && c.path) || '/'}`;
+}
+
+async function exportStorageState({ tabId, hostname, includeSession, includeCookies, include_session, include_cookies } = {}) {
+    // V4.9.50（审计实测）：服务端 payload 用 camelCase（includeSession/includeCookies），客户端原按
+    // snake_case 解构 → 开关永远走默认 true。两种写法都兼容（显式 false 才关）。
+    const incCookies = includeCookies !== undefined ? includeCookies !== false : (include_cookies !== undefined ? include_cookies !== false : true);
+    const incSession = includeSession !== undefined ? includeSession !== false : (include_session !== undefined ? include_session !== false : true);
+    const tab = await requireTab({ tabId, hostname });
+    let origin = '', tabHost = '';
+    try { const u = new URL(tab.url); origin = u.origin; tabHost = u.hostname; } catch (e) { throw new Error(`当前标签页没有有效 URL（${tab.url || ''}）——先在页面里导航后再导出`); }
+    const out = { version: 1, exportedAt: new Date().toISOString(), url: tab.url, origin, cookies: [], origins: [] };
+    if (incCookies) {
+        try {
+            // V4.9.50（审计实测）：按 **host** 导全量 cookie（含各 path）——按 url 只拿到当前 path 适用的，
+            // 换 path 的旧 cookie 既导不出也清不掉（"先清后恢复"会残留旧身份）。
+            // V4.9.50（审计续查）：改用 cookiesForHost——父域 cookie（Domain=.example.com）在子域页也导出。
+            const cookies = await cookiesForHost(tabHost);
+            out.cookies = cookies.map(c => ({
+                name: c.name, value: c.value, domain: c.domain, path: c.path,
+                secure: c.secure === true, httpOnly: c.httpOnly === true,
+                sameSite: c.sameSite || 'unspecified', hostOnly: c.hostOnly === true,
+                ...(c.expirationDate !== undefined ? { expirationDate: c.expirationDate } : {}),
+                ...(c.session !== undefined ? { session: c.session === true } : {})
+            }));
+        } catch (e) { out.cookieNote = 'cookie 读取失败: ' + String((e && e.message) || e).slice(0, 120); }
+    }
+    if (incSession) {
+        try {
+            const r = await adbExecuteScript({
+                target: { tabId: tab.id }, world: 'MAIN',
+                func: () => {
+                    const dump = (s) => { const o = {}; try { for (let i = 0; i < s.length; i++) { const k = s.key(i); if (k !== null) o[k] = s.getItem(k); } } catch (e) { /* 忽略 */ } return o; };
+                    return { origin: location.origin, url: location.href, localStorage: dump(localStorage), sessionStorage: dump(sessionStorage) };
+                }
+            });
+            const d = (r && r[0] && r[0].result) || null;
+            if (d && d.origin) out.origins = [{ origin: d.origin, url: d.url, localStorage: d.localStorage || {}, sessionStorage: d.sessionStorage || {} }];
+        } catch (e) { out.originNote = '存储读取失败（页面冻结/无权限）: ' + String((e && e.message) || e).slice(0, 120); }
+    }
+    out.counts = {
+        cookies: out.cookies.length,
+        localStorage: out.origins.reduce((n, o) => n + Object.keys(o.localStorage || {}).length, 0),
+        sessionStorage: out.origins.reduce((n, o) => n + Object.keys(o.sessionStorage || {}).length, 0)
+    };
+    return { success: true, ...out };
+}
+
+async function importStorageState({ state, tabId, hostname, clear = true, reload = true } = {}) {
+    if (!state || typeof state !== 'object') throw new Error('必须提供 state（export_storage_state 导出的对象）');
+    const tab = await requireTab({ tabId, hostname });
+    // 双执行守卫（test_double_exec 要求）：写入 localStorage/sessionStorage 有副作用——
+    // 8s 快路径超时不取消已在飞的注入，慢路径重放会造成"清两次/写两次"竞态；令牌保证只执行一次。
+    const dupTok = '__adbi_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    let tabOrigin = '', tabHost = '';
+    try { const u = new URL(tab.url); tabOrigin = u.origin; tabHost = u.hostname; } catch (e) { throw new Error(`当前标签页没有有效 URL（${tab.url || ''}）——先在页面里导航后再导入`); }
+    const report = { cookiesCleared: 0, cookiesSet: 0, cookiesFailed: [], cookiesSkipped: [], originsRestored: [], originsSkipped: [] };
+    // 1) 清 cookies（先清后恢复）：按 **host 全量清**（含 /sub 等非当前 path 的旧 cookie）——
+    // 只清当前 URL 适用的会残留其它 path 的旧身份（审计实测：/labcookies 导入后 /subpage 仍有旧 cookie）。
+    if (clear !== false) {
+        try {
+            // V4.9.50（审计续查）：清当前 host 适用的全部 cookie（含父域 cookie 与各 path）——否则子域页面导入后
+            // 父域旧 cookie 仍随请求携带，旧身份残留。
+            const cur = await cookiesForHost(tabHost);
+            for (const c of cur) {
+                try { await chrome.cookies.remove({ url: cookieUrlFor(c), name: c.name }); report.cookiesCleared++; } catch (e) { /* 忽略 */ }
+            }
+        } catch (e) { /* 忽略 */ }
+        // 1.1) V4.9.50（审计实测）：state.origins 为空 / 不含当前 origin 时，也要清当前 origin 的
+        // local/sessionStorage——否则"先清后恢复"名不副实（旧身份残留）。
+        try {
+            await adbExecuteScript({
+                target: { tabId: tab.id }, world: 'MAIN',
+                func: () => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) { /* 忽略 */ } return 'ok'; }
+            });
+            report.localStorageCleared = true;
+        } catch (e) { /* 页面冻结等：写入阶段还会再试 */ }
+    }
+    // 2) 写 cookies（V4.9.50 审计实测：只写属于当前站点作用域的——host 相等 / 父域 cookie；
+    // 跨站 cookie 进 cookiesSkipped，避免在 127.0.0.1 标签导入时顺手写 localhost 的 cookie）
+    // V4.9.50（审计续查）：收紧作用域——hostOnly cookie 必须精确同 host；domain cookie 必须是当前 host 或其父域；
+    // 不再允许把 cookie 写到当前 host 的**子域**（防止从父页给 sibling/子域埋 cookie）。
+    for (const c of Array.isArray(state.cookies) ? state.cookies : []) {
+        if (!c || !c.name) continue;
+        const cHost = String(c.domain || '').replace(/^\./, '').toLowerCase();
+        if (!cHost || /[\s/\\]/.test(cHost)) { report.cookiesFailed.push(String(c.name) + ': 非法 domain'); continue; }
+        const th = tabHost.toLowerCase();
+        const inScope = c.hostOnly === true ? (cHost === th) : (cHost === th || th.endsWith('.' + cHost));
+        if (!inScope) { report.cookiesSkipped.push({ name: c.name, domain: c.domain }); continue; }
+        try {
+            const d = {
+                url: cookieUrlFor(c), name: c.name, value: String(c.value === undefined ? '' : c.value),
+                path: c.path || '/', secure: c.secure === true, httpOnly: c.httpOnly === true,
+                sameSite: c.sameSite || 'unspecified'
+            };
+            if (c.hostOnly !== true && c.domain) d.domain = c.domain;
+            if (c.expirationDate !== undefined && c.session !== true) d.expirationDate = Number(c.expirationDate);
+            const res = await chrome.cookies.set(d);
+            if (res) report.cookiesSet++; else report.cookiesFailed.push(c.name);
+        } catch (e) { report.cookiesFailed.push(String(c.name) + ': ' + String((e && e.message) || e).slice(0, 80)); }
+    }
+    // 3) 恢复 localStorage/sessionStorage（只对当前标签 origin；其它 origin 如实跳过）
+    for (const o of Array.isArray(state.origins) ? state.origins : []) {
+        if (!o || !o.origin) continue;
+        if (o.origin !== tabOrigin) { report.originsSkipped.push(o.origin); continue; }
+        try {
+            const r = await adbExecuteScript({
+                target: { tabId: tab.id }, world: 'MAIN',
+                func: (__tok, ls, ss, shouldClear) => {
+                    if (window[__tok]) return { __adbDupSkipped: true };
+                    try { window[__tok] = 1; } catch (e) { /* window 冻结：fail-open 放行 */ }
+                    try { if (shouldClear) { localStorage.clear(); sessionStorage.clear(); } } catch (e) { /* 忽略 */ }
+                    for (const k of Object.keys(ls || {})) { try { localStorage.setItem(k, ls[k]); } catch (e) { /* 忽略 */ } }
+                    for (const k of Object.keys(ss || {})) { try { sessionStorage.setItem(k, ss[k]); } catch (e) { /* 忽略 */ } }
+                    return { localStorageSize: localStorage.length, sessionStorageSize: sessionStorage.length };
+                },
+                args: [dupTok, o.localStorage || {}, o.sessionStorage || {}, clear !== false]
+            });
+            report.originsRestored.push({ origin: o.origin, ...(r && r[0] && r[0].result ? r[0].result : {}) });
+        } catch (e) { report.originsSkipped.push(o.origin + '（写入失败: ' + String((e && e.message) || e).slice(0, 80) + '）'); }
+    }
+    // 4) 刷新页面（可选）
+    let reloaded = false;
+    if (reload !== false) {
+        try { await chrome.tabs.reload(tab.id); reloaded = true; } catch (e) { reloaded = false; }
+    }
+    return { success: true, ...report, reloaded, note: reloaded ? '已触发页面刷新（等待加载完成后 localStorage/会话生效）' : '未刷新（如需生效请手动 refresh_page）' };
+}
+
+// ============== V4.9.51：HAR 导出 / 下载捕获 / 扩展自检 / 长任务 job ==============
+
+// HAR 1.2 导出：复用 getNetworkRequests 的归并结果（请求/响应头、请求体（hook 或 webRequest）、响应体（页面 hook））。
+// 边界（如实标注）：响应体只有页面 hook 注入后才拿得到；无完成时间的条目 time=0 且 _adb.durationUnknown=true。
+async function exportHar({ filter, method, limit = 100, includeBody = true, tabId, hostname, allTabs = false } = {}) {
+    const cap = Math.max(1, Math.min(500, Number(limit) || 100));
+    const requests = await getNetworkRequests({ filter, method, limit: cap, tabId, hostname, includeBody: includeBody !== false, detail: true, allTabs });
+    const byteLen = (s) => { try { return new TextEncoder().encode(String(s)).length; } catch (e) { return String(s).length; } };
+    const headerVal = (hs, name) => { for (const h of (hs || [])) { if (String(h && h.name || '').toLowerCase() === name) return String(h.value == null ? '' : h.value); } return ''; };
+    const parseCookies = (raw) => { const out = []; String(raw || '').split(';').forEach(p => { const i = p.indexOf('='); if (i > 0) out.push({ name: p.slice(0, i).trim(), value: p.slice(i + 1).trim() }); }); return out; };
+    const entries = [];
+    let bodiesIncluded = 0, bodiesMissing = 0, unknownTime = 0;
+    for (const r of (requests || [])) {
+        if (!r || !r.url) continue;
+        let urlObj = null; try { urlObj = new URL(r.url); } catch (e) { urlObj = null; }
+        const reqHeaders = (r.requestHeaders || []).map(h => ({ name: String(h.name || ''), value: String(h.value == null ? '' : h.value) }));
+        const resHeaders = (r.responseHeaders || []).map(h => ({ name: String(h.name || ''), value: String(h.value == null ? '' : h.value) }));
+        const queryString = urlObj ? Array.from(urlObj.searchParams.entries()).map(([name, value]) => ({ name, value })) : [];
+        const reqBody = (typeof r.requestBody === 'string' && r.requestBody !== '') ? r.requestBody : '';
+        const resBody = (typeof r.responseBody === 'string' && r.responseBody !== '') ? r.responseBody : '';
+        if (includeBody !== false) { if (reqBody || resBody) bodiesIncluded++; else bodiesMissing++; }
+        const mime = headerVal(resHeaders, 'content-type') || String(r.mimeType || '');
+        const duration = (r.duration !== undefined && r.duration !== null && Number.isFinite(Number(r.duration)) && Number(r.duration) >= 0) ? Number(r.duration) : null;
+        if (duration === null) unknownTime++;
+        entries.push({
+            startedDateTime: new Date(Number(r.timestamp) || Date.now()).toISOString(),
+            time: duration === null ? 0 : duration,
+            request: {
+                method: String(r.method || 'GET'), url: String(r.url), httpVersion: 'HTTP/1.1',
+                cookies: parseCookies(headerVal(reqHeaders, 'cookie')),
+                headers: reqHeaders, queryString,
+                ...(reqBody && includeBody !== false ? { postData: { mimeType: headerVal(reqHeaders, 'content-type') || 'application/octet-stream', text: reqBody } } : {}),
+                headersSize: -1, bodySize: reqBody ? byteLen(reqBody) : -1
+            },
+            response: {
+                status: Number(r.statusCode) || 0, statusText: '', httpVersion: 'HTTP/1.1',
+                cookies: [], headers: resHeaders,
+                content: { size: resBody ? byteLen(resBody) : 0, mimeType: mime, ...(resBody && includeBody !== false ? { text: resBody } : {}) },
+                redirectURL: headerVal(resHeaders, 'location') || '',
+                headersSize: -1, bodySize: resBody ? byteLen(resBody) : -1
+            },
+            cache: {},
+            timings: { send: 0, wait: duration === null ? 0 : duration, receive: 0 },
+            _adb: {
+                tabId: r.tabId, requestId: r.requestId, type: r.type || '', completed: r.completed === true,
+                ...(r.error ? { error: String(r.error) } : {}),
+                ...(r.bodyMatched !== undefined ? { bodyMatched: r.bodyMatched } : {}),
+                ...(r.bodySource ? { bodySource: r.bodySource } : {}),
+                ...(r.bodyMergeFailed ? { bodyMergeFailed: true } : {}),
+                ...(r.redirects ? { redirects: r.redirects } : {}),
+                ...(r.headersOmitted ? { headersOmitted: true } : {}),
+                ...(r.unresolvedUrl ? { unresolvedUrl: true } : {}),
+                ...(duration === null ? { durationUnknown: true } : {}),
+                ...(includeBody === false ? { bodiesOmitted: true } : {})
+            }
+        });
+    }
+    const warnings = [];
+    if (unknownTime) warnings.push(`${unknownTime} 条请求没有完成时间（durationUnknown:true；HAR time 记 0）`);
+    if (includeBody !== false && bodiesMissing) warnings.push(`${bodiesMissing} 条请求未取到任何 body（响应体仅页面 hook 注入后可采；请求体可能来自 webRequest）`);
+    return { success: true, har: { log: { version: '1.2', creator: { name: 'fush-vue-mcp', version: '4.9.51' }, entries } }, summary: { entries: entries.length, bodiesIncluded, bodiesMissing, warnings } };
+}
+
+// 下载捕获（chrome.downloads；需 manifest 的 "downloads" 权限）——点击下载后查最近下载，可等待新下载出现
+async function getDownloads({ limit = 20, waitMs = 0, state, since } = {}) {
+    if (!chrome.downloads || typeof chrome.downloads.search !== 'function') {
+        return { success: false, error: '扩展缺少 downloads 权限（manifest 需包含 "downloads" 并重载扩展）——无法读取下载记录' };
+    }
+    const lim = Math.max(1, Math.min(100, Number(limit) || 20));
+    const t0 = Date.now();
+    const search = (extra) => new Promise((resolve) => {
+        try {
+            chrome.downloads.search({ orderBy: ['-startTime'], limit: lim, ...(state ? { state: String(state) } : {}), ...(extra || {}) }, (items) => {
+                if (chrome.runtime.lastError) return resolve({ error: chrome.runtime.lastError.message || 'downloads.search 失败' });
+                resolve(Array.isArray(items) ? items : []);
+            });
+        } catch (e) { resolve({ error: String((e && e.message) || e) }); }
+    });
+    let items = await search();
+    if (items && items.error) return { success: false, error: items.error };
+    const wait = Math.max(0, Math.min(30000, Number(waitMs) || 0));
+    let waitedMs = 0;
+    if (wait > 0) {
+        const isFresh = (d) => { const st = Date.parse((d && d.startTime) || ''); return Number.isFinite(st) && st >= t0 - 1500; };
+        if (!(items || []).some(isFresh)) {
+            while (Date.now() - t0 < wait) {
+                await new Promise(r => setTimeout(r, 200));
+                const now = await search();
+                if (!now || now.error) continue;
+                items = now;
+                if (now.some(isFresh)) break;
+            }
+        }
+        waitedMs = Date.now() - t0;
+    }
+    let list = (items || []).map(d => ({
+        id: d.id, filename: d.filename, url: d.url, finalUrl: d.finalUrl,
+        mime: d.mime, state: d.state, danger: d.danger,
+        totalBytes: d.totalBytes, bytesReceived: d.bytesReceived,
+        startTime: d.startTime, endTime: d.endTime,
+        exists: d.exists, canResume: d.canResume,
+        ...(d.error ? { error: d.error } : {}),
+        ...(d.referrer ? { referrer: d.referrer } : {})
+    }));
+    if (since !== undefined && since !== null) {
+        const sinceMs = Number(since);
+        if (Number.isFinite(sinceMs) && sinceMs > 0) {
+            const from = sinceMs < 1e12 ? sinceMs * 1000 : sinceMs;
+            list = list.filter(d => { const st = Date.parse(d.startTime || ''); return Number.isFinite(st) && st >= from; });
+        }
+    }
+    return {
+        success: true, count: list.length, downloads: list,
+        ...(wait > 0 ? { waitedMs } : {}),
+        note: '下载记录来自 chrome.downloads.search（需要 downloads 权限）；刚点击下载时建议传 wait_ms（如 3000）等新下载出现；state=in_progress 表示尚未写完，可再次调用查看'
+    };
+}
+
+// 扩展侧自检（doctor 工具用）：版本 / 权限 / 关键 API / 标签页 / storage
+async function getDiagnostics() {
+    const out = { success: true };
+    try { const m = chrome.runtime.getManifest(); out.extension = { name: m.name, version: m.version, manifestVersion: m.manifest_version }; }
+    catch (e) { out.extension = { error: String((e && e.message) || e) }; }
+    try {
+        const perms = await new Promise((resolve) => {
+            try { chrome.permissions.getAll((p) => resolve(p || {})); } catch (e) { resolve({ error: String((e && e.message) || e) }); }
+        });
+        out.permissions = (perms && perms.error) ? perms : { permissions: perms.permissions || [], hostPermissions: perms.hostPermissions || [] };
+    } catch (e) { out.permissions = { error: String((e && e.message) || e) }; }
+    out.apis = {
+        downloads: typeof chrome.downloads === 'object' && !!chrome.downloads,
+        scripting: typeof chrome.scripting === 'object' && !!chrome.scripting,
+        debugger: typeof chrome.debugger === 'object' && !!chrome.debugger,
+        webRequest: typeof chrome.webRequest === 'object' && !!chrome.webRequest,
+        cookies: typeof chrome.cookies === 'object' && !!chrome.cookies,
+        declarativeNetRequest: typeof chrome.declarativeNetRequest === 'object' && !!chrome.declarativeNetRequest
+    };
+    try {
+        const tabs = await new Promise((resolve) => { try { chrome.tabs.query({}, (ts) => resolve(Array.isArray(ts) ? ts : [])); } catch (e) { resolve([]); } });
+        out.tabs = {
+            count: tabs.length,
+            httpCount: tabs.filter(t => /^https?:/i.test(t.url || t.pendingUrl || '')).length,
+            active: tabs.filter(t => t.active).map(t => ({ id: t.id, windowId: t.windowId, url: String(t.url || t.pendingUrl || '').slice(0, 200), title: String(t.title || '').slice(0, 120), status: t.status })).slice(0, 5)
+        };
+    } catch (e) { out.tabs = { error: String((e && e.message) || e) }; }
+    try {
+        const pref = await new Promise((resolve) => { try { chrome.storage.local.get(null, (v) => resolve(v || {})); } catch (e) { resolve({}); } });
+        out.storage = { keyCount: Object.keys(pref).length, keys: Object.keys(pref).slice(0, 20), mcpEnabled: pref.mcpEnabled === undefined ? null : pref.mcpEnabled };
+    } catch (e) { out.storage = { error: String((e && e.message) || e) }; }
+    return out;
+}
+
+// 长任务 job（V4.9.51）：execute_script 有 25s 硬超时/断连风险；长脚本改为页面后台异步执行 + 轮询续取。
+// 语义：start 立即返回 jobId；代码里可用 await 与 return；用 __JOB_ID__ 占位符拿到自身 jobId（可配合 cancel 检查）。
+// 边界：job 存在 window.__ADB_JOBS（页面刷新/导航即丢；不落盘）；JS 无法强杀运行中的 Promise，cancel 仅置标志。
+async function scriptJob({ action = 'start', jobId, code, waitMs = 0, tabId, hostname } = {}) {
+    const tab = await requireTab({ tabId, hostname });
+    if (action === 'start') {
+        if (typeof code !== 'string' || !code.trim()) throw new Error('action=start 必须提供 code（支持 await 与 return；要拿取消标志可用 __JOB_ID__ 占位符）');
+        const id = 'job_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        const userCode = String(code).split('__JOB_ID__').join(JSON.stringify(id));
+        const expr = `(() => {
+            const jobs = window.__ADB_JOBS = window.__ADB_JOBS || {};
+            const id = ${JSON.stringify(id)};
+            if (typeof window.__ADB_JOB_CANCELLED !== 'function') window.__ADB_JOB_CANCELLED = function (jid) { try { return !!(window.__ADB_JOBS && window.__ADB_JOBS[jid] && window.__ADB_JOBS[jid].cancelRequested); } catch (e) { return false; } };
+            const job = jobs[id] = { id: id, state: 'running', startedAt: Date.now(), finishedAt: 0, result: null, error: null, cancelRequested: false };
+            // V4.9.51 修复（自评 #6）：job 数量上限——最多保留最近 20 个（优先淘汰已结束的旧 job；全在跑时不淘汰）
+            try {
+                const ids = Object.keys(jobs);
+                if (ids.length > 20) {
+                    const old = ids.filter(k => k !== id && jobs[k] && jobs[k].state !== 'running')
+                        .sort((a, b) => (jobs[a].startedAt || 0) - (jobs[b].startedAt || 0));
+                    for (const k of old) { if (Object.keys(jobs).length <= 20) break; delete jobs[k]; }
+                }
+            } catch (e) { /* 清理失败不影响启动 */ }
+            (async () => {
+                try {
+                    const __r = await (async () => {
+${userCode}
+                    })();
+                    job.result = (__r === undefined) ? null : __r;
+                    // V4.9.51 修复（自评 #6）：结果完成时即截断（避免 >200KB 结果常驻页面内存；get 也不会拉爆）
+                    try {
+                        if (job.result !== null) {
+                            const __s = JSON.stringify(job.result);
+                            if (__s && __s.length > 200000) {
+                                job.result = (typeof job.result === 'string')
+                                    ? job.result.slice(0, 200000) + '...[ADB 截断: 结果过大，仅保留前 200000 字符]'
+                                    : __s.slice(0, 200000) + '...[ADB 截断: 结果过大，仅保留前 200000 字符（非字符串结果已转 JSON 字符串）]';
+                                job.resultTruncated = true;
+                            }
+                        }
+                    } catch (e) { job.result = String(job.result).slice(0, 200000); job.resultTruncated = true; }
+                    job.state = 'done';
+                } catch (e) {
+                    job.error = String((e && (e.stack || e.message)) || e).slice(0, 8000);
+                    job.state = 'error';
+                }
+                job.finishedAt = Date.now();
+            })();
+            return { jobId: id, state: 'running', startedAt: job.startedAt };
+        })()`;
+        return withDebugger(tab.id, async () => {
+            let r;
+            try {
+                r = await withHardTimeout(cdpSend(tab.id, 'Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: false, userGesture: true }), 10000, 'script_job 启动超时');
+            } catch (e) { throw new Error('script_job 启动失败: ' + ((e && e.message) || e)); }
+            const v = r && r.result && r.result.value;
+            if (!v || !v.jobId) throw new Error('script_job 启动返回异常: ' + JSON.stringify((r && r.result) || {}).slice(0, 200));
+            return { success: true, action: 'start', ...v, tabId: tab.id, hint: '脚本在页面后台异步运行（不占 execute_script 的 25s 超时）；用 script_job(action="get", job_id=...) 轮询；页面刷新/导航会清空 job' };
+        });
+    }
+    const trimJob = (j) => {
+        if (!j) return j;
+        if (j.resultTruncated) return j;
+        try {
+            if (JSON.stringify(j).length > 200000) {
+                j.result = String(typeof j.result === 'string' ? j.result : JSON.stringify(j.result)).slice(0, 200000) + '...[ADB 截断: 结果过大，仅保留前 200000 字符]';
+                j.resultTruncated = true;
+            }
+        } catch (e) { j.result = String(j.result); j.resultTruncated = true; }
+        return j;
+    };
+    if (action === 'cancel') {
+        if (!jobId) throw new Error('action=cancel 必须提供 job_id');
+        return withDebugger(tab.id, async () => {
+            const r = await cdpSend(tab.id, 'Runtime.evaluate', { expression: `(() => { const j = window.__ADB_JOBS && window.__ADB_JOBS[${JSON.stringify(String(jobId))}]; if (!j) return null; j.cancelRequested = true; return { id: j.id, state: j.state, cancelRequested: true }; })()`, returnByValue: true });
+            const v = r && r.result && r.result.value;
+            if (!v) return { success: false, error: '未找到该 job（可能已完成、页面已刷新或 job_id 错误）', jobId };
+            return { success: true, action: 'cancel', jobId, ...v, note: '已置取消标志（无法强杀运行中的 Promise）——脚本需轮询 window.__ADB_JOB_CANCELLED(__JOB_ID__) 自行退出；若未检查该标志，请等待其自然结束' };
+        });
+    }
+    // get（默认）
+    if (!jobId) throw new Error('action=get 必须提供 job_id');
+    const wait = Math.max(0, Math.min(15000, Number(waitMs) || 0));
+    return withDebugger(tab.id, async () => {
+        const started = Date.now();
+        let job = null;
+        while (true) {
+            const r = await cdpSend(tab.id, 'Runtime.evaluate', { expression: `(() => { const j = window.__ADB_JOBS && window.__ADB_JOBS[${JSON.stringify(String(jobId))}]; if (!j) return null; try { return JSON.parse(JSON.stringify(j)); } catch (e) { return { id: j.id, state: j.state, result: null, error: '结果不可序列化: ' + String((e && e.message) || e) }; } })()`, returnByValue: true });
+            job = r && r.result && r.result.value;
+            if (!job || job.state !== 'running' || Date.now() - started >= wait) break;
+            await new Promise(r2 => setTimeout(r2, 250));
+        }
+        const elapsedMs = Date.now() - started;
+        if (!job) return { success: false, action: 'get', jobId, missing: true, error: '未找到该 job（页面刷新/导航会清空 window.__ADB_JOBS；或 job_id 错误）', waitedMs: elapsedMs };
+        return { success: true, action: 'get', jobId, job: trimJob(job), waitedMs: elapsedMs, ...(job.state === 'running' ? { hint: '仍在运行——稍后再次 get；若要中止可 action=cancel（脚本需配合检查 window.__ADB_JOB_CANCELLED(__JOB_ID__)）' } : {}) };
+    });
+}

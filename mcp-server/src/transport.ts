@@ -391,6 +391,10 @@ export const SIDE_EFFECT_CMDS = new Set([
   'NEW_TAB',
   // V4.9.41：上传文件/环境模拟/标签关闭/console 注入都会改状态——超时后不能盲目重发
   'UPLOAD_FILE', 'EMULATE', 'TAB_MANAGE', 'CONSOLE_LOG',
+  // V4.9.50：下拉选择 / 会话状态导入（先清后恢复）同样有副作用——超时不等于没发生
+  'SELECT_OPTION', 'IMPORT_STORAGE_STATE',
+  // V4.9.51：长任务 job start 执行任意 JS（超时可能已启动）；get/cancel 同命令级保守归类
+  'SCRIPT_JOB',
   'NAVIGATE_TO', 'REFRESH_PAGE', 'AUTO_FILL_FORM', 'AUTO_LOGIN_AND_CAPTURE',
   // V4.9.11：调试控制改变页面状态（暂停/改断点/分离）——超时后可能已生效，不能盲目重发
   'DEBUG_CONTROL',
@@ -486,6 +490,12 @@ export interface ScopedCommands {
     EXTRACT_PAGE_DATA: TabScope & Payloads.ExtractPageDataPayload;
     EXTRACT_REACT_DATA: TabScope & Payloads.ExtractReactDataPayload;    EXTRACT_VUE_DATA: TabScope & Payloads.ExtractVueDataPayload;
     FILL_INPUT: TabScope & Payloads.FillInputPayload;
+    EXPORT_STORAGE_STATE: TabScope & Payloads.ExportStorageStatePayload;
+    IMPORT_STORAGE_STATE: TabScope & Payloads.ImportStorageStatePayload;
+    // V4.9.51：HAR 导出（按标签/过滤）/ 长任务 job
+    EXPORT_HAR: TabScope & Payloads.ExportHarPayload;
+    SCRIPT_JOB: TabScope & Payloads.ScriptJobPayload;
+    SELECT_OPTION: TabScope & Payloads.SelectOptionPayload;
     GET_CAPTURED_ENCRYPTION: TabScope & Payloads.GetCapturedEncryptionPayload;
     GET_CONSOLE_MESSAGES: TabScope & Payloads.GetConsoleMessagesPayload;
     GET_CRYPTO_REGISTRY: TabScope & Payloads.GetCryptoRegistryPayload;
@@ -505,6 +515,10 @@ export interface ScopedCommands {
     GET_WS_FRAMES: TabScope & Payloads.GetWsFramesPayload;
     HANDLE_DIALOG: TabScope & Payloads.HandleDialogPayload;
     HOOK_ROUTE_ARRAY: TabScope & Payloads.HookRouteArrayPayload;
+    // 本轮审计 P1：GET_HOOK_DATA 从 UnscopedCommands 移入——它的 handler 确实按 tabId
+    // 过滤结果、clear=true 时只清该 tab 的缓冲，作用域是真实存在的。放在 Unscoped 里
+    // 等于放弃 TabScope 的类型保护：任一处漏传 tabId 就会静默退化成"返回/清空所有 tab 的数据"。
+    GET_HOOK_DATA: TabScope & Payloads.GetHookDataPayload;
   // V4.9.46：规则式改包 / mock / 阻断（CDP Fetch 域）
   SET_INTERCEPT_RULE: TabScope & Payloads.SetInterceptRulePayload;
   LIST_INTERCEPT_RULES: TabScope & Payloads.ListInterceptRulesPayload;
@@ -544,10 +558,13 @@ export interface ScopedCommands {
 type UnscopedCommands =
     | 'ADD_HEADER' | 'BATCH_UPDATE_HEADERS' | 'CONFIGURE_HOOK' | 'CREATE_HEADER_GROUP'
     | 'DELETE_HEADER' | 'DELETE_HEADER_GROUP'
-    | 'GET_HEADERS_CONFIG' | 'GET_HOOK_DATA'
+    | 'GET_HEADERS_CONFIG'
+    // 注：GET_HOOK_DATA 已移出（见 ScopedCommands）——它的 handler 真的按 tabId 过滤/清理
     | 'LIST_AVAILABLE_SCRIPTS' | 'RELOAD_EXTENSION'
     // V4.9.39：新建标签不作用于某个既有页面（因此无需 TabScope）——由 chrome.tabs.create 在后台开
     | 'NEW_TAB'
+    // V4.9.51：下载记录（全局 chrome.downloads）/ 扩展自检（全局，不作用于页面）
+    | 'GET_DOWNLOADS' | 'GET_DIAGNOSTICS'
     | 'SWITCH_HEADER_GROUP' | 'TOGGLE_HEADER' | 'UPDATE_HEADER';
 
 /** 严格重载：作用于页面的命令 → payload 必须满足 `TabScope` */

@@ -77,18 +77,34 @@
         }
     }
 
+    // 本轮 P1：上报时带 content script 的 per-load token（见 content.js 的 UPLINK_TOKEN）。
+    // 只有读到值才缓存——content.js 可能晚于本脚本执行，第一次读不到就下次再试。
+    let _uplinkTk = null;
+    function uplinkToken() {
+        if (_uplinkTk) return _uplinkTk;
+        try { _uplinkTk = localStorage.getItem('__adb_uplink_tk__') || null; } catch (e) { _uplinkTk = null; }
+        return _uplinkTk || undefined;
+    }
+
     function forward(level, args) {
         try {
-            const text = serializeArgs(args);
+            let text = serializeArgs(args);
             if (!text) return;
-            if (text.length > MAX_LENGTH) return;
+            if (text.length > MAX_LENGTH) {
+                // 审计修复（P1）：原实现是 `return` ——**整条丢弃**。而 hook_responseText 自己
+                // 就把响应截到 4096、再经 JSON.stringify 转义，长度必然超过 MAX_LENGTH(4000)，
+                // 于是"大响应"在结果里表现为**根本没抓到**，模型会把"超长"读成"没有这个数据"。
+                // 改为截断保留前段并带标记（与 X-ADB 系列同一命名范式）。
+                text = text.slice(0, MAX_LENGTH) + `\n...[ADB 截断: 原 ${text.length} 字符，仅保留前 ${MAX_LENGTH}]`;
+            }
             if (!HOOK_KEYWORD.test(text)) return;
             window.postMessage({
                 type: 'CONSOLE_LOG',
                 source: 'hook-console-bridge',
                 level: level,
                 text: text,
-                timestamp: Date.now()
+                timestamp: Date.now(),
+                tk: uplinkToken()
             }, '*');
         } catch (e) { /* 忽略 */ }
     }

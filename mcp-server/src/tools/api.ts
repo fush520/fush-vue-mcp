@@ -1,6 +1,8 @@
 // ============== API 面（chunk 挖掘/未授权流水线/泄露扫描/密钥提取/Nuxt） ==============
 // P0-2 拆分自 index.ts——工具注册文本原样搬运，逻辑零改动。
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { isBrowserConnected, sendToBrowserRetry, sendToBrowser } from "../transport.js";
@@ -1072,9 +1074,9 @@ server.tool(
 // 96. sourcemap 泄露探测（V4.7：vite/webpack 忘关 sourcemap = 全量源码泄露，常见真实漏洞）
 server.tool(
   "check_sourcemaps",
-  "sourcemap 泄露探测：对页面全部 JS chunk 逐个匿名探测 .map 文件（200 + JSON sourcemap 结构 = 源码泄露，可还原全部前端源码含接口/逻辑/注释）。构建时未关 sourcemap 是生产环境常见漏配。返回体区分**三态**：`checked`（真探到结论）/ `failed`（探测失败=**未验证**）/ `leakedCount`——failed 的 chunk 不等于安全，别把整体结论读成\"全站没有泄露\"",
+  "sourcemap 泄露探测：对页面**已加载**的 JS chunk 逐个匿名探测 .map 文件（200 + JSON sourcemap 结构 = 源码泄露，可还原全部前端源码含接口/逻辑/注释）。构建时未关 sourcemap 是生产环境常见漏配。返回体区分**三态**：`checked`（真探到结论）/ `failed`（探测失败=**未验证**）/ `leakedCount`——failed 的 chunk 不等于安全，别把整体结论读成\"全站没有泄露\"。**只探已加载 chunk，不展开懒加载模块**（要更全的清单先跑 route_api_graph 或提高 max_chunks）；探到泄露后用 restore_sourcemap 把源码真正还原出来",
   {
-    max_chunks: z.number().int().min(1).max(200).optional().describe("chunk 探测**总量**上限（默认 60）——含懒加载展开，是本次扫描的总配额而非每个种子的配额（防止大站展开出数千请求）"),
+    max_chunks: z.number().int().min(1).max(200).optional().describe("chunk 探测**总量**上限（默认 60）——本次扫描的总配额，防止大站打出数千请求"),
     tab_id: z.number().int().optional().describe("目标标签页 ID（省略则用活动标签页）"),
     hostname: z.string().optional().describe("目标 hostname（在该域名的标签页上执行）")
   },
@@ -1337,6 +1339,677 @@ const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/;
         content: [{ type: "text", text: `JWT 分析失败: ${error.message}` }],
         isError: true
       };
+    }
+  }
+);
+
+// ============ V4.9.47 新增：sourcemap 源码还原 + CSPT 静态靶点 ============
+
+// 96 号 check_sourcemaps 只回答"泄露了没有"。这里把 sourcesContent 真正落盘成源码树——
+// 压缩产物里**已经不存在**的东西（被注释掉的调试接口、原始变量名、隐藏/未注册路由定义、
+// 完整数据流）在还原出的 .vue/.ts 里全都在，这是"读压缩代码猜"与"读原始源码"的分水岭。
+// 安全要点：落盘路径由**目标站可控的 sources 字符串**决定，必须先 sanitize 再二次校验，
+// 否则就是目录穿越（`../../` 直接拼路径的老漏洞）。
+const SM_MAX_MAP_BYTES = 30 * 1024 * 1024;
+const SM_MAX_FILE_BYTES = 5 * 1024 * 1024;
+const SM_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+const SM_MAX_FILES = 3000;
+
+function safeSourceRel(src: string, idx: number): string {
+  const s = String(src || "")
+    .replace(/^webpack:\/\/[^/]*\//, "")
+    .replace(/^webpack:\/\//, "")
+    .replace(/^(?:vite|file|rollup|ng):\/\//, "")
+    .replace(/[?#].*$/, "");
+  const safe: string[] = [];
+  for (const p of s.split(/[\\/]+/).filter(Boolean)) {
+    if (p === "." || p === "..") continue;          // 穿越段直接丢弃
+    if (/^[a-zA-Z]:$/.test(p)) continue;            // Windows 盘符
+    safe.push(p.replace(/[<>:"|*]/g, "_"));         // Windows 非法字符
+  }
+  const rel = safe.join("/");
+  // 判的是**清洗后的相对串本身**。不能写 path.isAbsolute(path.resolve(rel))——
+  // resolve() 永远返回绝对路径，那样每条都会掉进兜底（原型阶段实际踩过这个坑）。
+  if (!rel || path.isAbsolute(rel) || rel.includes("..")) return `_unnamed/source_${idx}.txt`;
+  return rel;
+}
+
+function resolveProjectRoot(): string {
+  // CJS bundle 位于 mcp-server/dist，上两级即项目根；tsx 直跑 ESM 时 __dirname 未声明，退回 cwd
+  const d = typeof __dirname === "string" ? __dirname : "";
+  return d ? path.resolve(d, "..", "..") : process.cwd();
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 下面两个 helper 修的是 restore_sourcemap 自己的两个安全问题（审计 P1/P2）：
+//   · SSRF：mapUrl 来自**页面资源清单**（目标站可控）。恶意页面可以放一个
+//     指向 http://127.0.0.1:PORT/x.js 的资源，服务端就会替它去请求 ——
+//     这正是绕过浏览器 PNA/CORS 的服务端请求原语（盲 SSRF / 内网端口探测）。
+//   · OOM：原实现先 `resp.text()` 再判体积，完整 body 已经进内存了；
+//     且 safeFetch 的 20s 定时器在拿到**响应头**后就 clearTimeout，text() 本身无超时。
+//     gzip bomb / 伪 content-length 足以打爆 MCP 进程。
+// ────────────────────────────────────────────────────────────────────────────
+
+function isBlockedHost(hostname: string): boolean {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "").trim();
+  if (!h) return true;
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".internal") || h.endsWith(".local")) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 0 || a === 10 || a === 127) return true;          // 0/8、10/8、环回
+    if (a === 169 && b === 254) return true;                     // 链路本地（含云元数据 169.254.169.254）
+    if (a === 172 && b >= 16 && b <= 31) return true;            // 172.16/12
+    if (a === 192 && b === 168) return true;                     // 192.168/16
+    if (a === 100 && b >= 64 && b <= 127) return true;           // CGNAT
+    if (a >= 224) return true;                                   // 组播/保留
+  }
+  if (h === "::1" || h === "::") return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;                // IPv6 链路本地
+  if (/^f[cd][0-9a-f]{2}:/i.test(h)) return true;                // IPv6 ULA
+  return false;
+}
+
+// 带字节上限 + 硬超时的 body 读取：全程累计，超限立刻 cancel，绝不把完整 body 留在内存里
+async function readBodyCapped(
+  resp: any,
+  maxBytes: number,
+  timeoutMs: number
+): Promise<{ text: string; tooBig: boolean; timedOut: boolean }> {
+  const body: any = resp && resp.body;
+  if (!body || typeof body.getReader !== "function") {
+    // 降级：无流支持——至少补上硬超时（原来 text() 完全没有超时）
+    try {
+      const text = await Promise.race([
+        resp.text(),
+        new Promise<string>((_, rej) => setTimeout(() => rej(new Error("body-timeout")), timeoutMs))
+      ]) as string;
+      return { text, tooBig: text.length > maxBytes, timedOut: false };
+    } catch (e: any) {
+      if (/body-timeout/i.test(String(e && e.message))) return { text: "", tooBig: false, timedOut: true };
+      throw e;
+    }
+  }
+  const reader = body.getReader();
+  let timer: any = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise<never>((_, rej) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { reader.cancel(); } catch (_) { /* 忽略 */ }
+      rej(new Error("body-timeout"));
+    }, timeoutMs);
+  });
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const step = await Promise.race([reader.read(), timeoutPromise]) as any;
+      if (!step || step.done) break;
+      const v = step.value;
+      if (v && v.byteLength) {
+        total += v.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) { /* 忽略 */ }
+          return { text: "", tooBig: true, timedOut: false };
+        }
+        chunks.push(v);
+      }
+    }
+    const text = Buffer.concat(chunks.map(c => Buffer.from(c))).toString("utf8");
+    return { text, tooBig: false, timedOut: false };
+  } catch (e: any) {
+    if (timedOut || /body-timeout/i.test(String(e && e.message))) return { text: "", tooBig: false, timedOut: true };
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+server.tool(
+  "restore_sourcemap",
+  "下载可访问的 sourcemap 并把 sourcesContent **还原成可读源码树**（不只是探测泄露）。压缩 chunk 里已经丢失的东西——注释掉的调试接口、原始变量名、隐藏/未注册路由定义、完整业务逻辑——在还原出的 .vue/.ts 里全都在，AI 可直接 Read 原始源码找漏洞。无 sourcesContent 的 .map 会如实降级为只列文件清单（不假装还原成功）。sources 路径已 sanitize + 二次校验，目标站无法借 ../../ 做目录穿越；落盘目录限定在项目内。",
+  {
+    max_chunks: z.number().int().min(1).max(200).optional().describe("探测的 chunk 总量上限（默认 40）"),
+    chunk_url: z.string().optional().describe("只还原 URL 含该子串的 chunk（完整 URL 或文件名片段）"),
+    out_dir: z.string().optional().describe("落盘目录，相对项目根（默认 temp/sourcemap/{host}/{时间戳}）；必须位于项目目录内"),
+    tab_id: z.number().int().optional().describe("目标标签页 ID（省略则用活动标签页）"),
+    hostname: z.string().optional().describe("目标 hostname（在该域名的标签页上执行）")
+  },
+  async ({ max_chunks = 40, chunk_url, out_dir, tab_id: tabId, hostname }) => {
+    try {
+      const chunkList: any = await sendToBrowserRetry("GET_JS_CHUNKS", { maxChunks: max_chunks, tabId, hostname }, 30000);
+      const allChunks: any[] = Array.isArray(chunkList?.chunks) ? chunkList.chunks : [];
+      // 审计 P1：**先过滤再截断**——原实现先 slice(0,max_chunks) 再 filter，目标 chunk 落在
+      // 窗口外时会断言"没有 URL 含 X 的 chunk（共采集到 N 个）"，明明存在却报不存在，
+      // 还用全量 N 暗示"都搜过了"。
+      let chunks: any[] = chunk_url
+        ? allChunks.filter((c: any) => String(c?.url || "").includes(chunk_url))
+        : allChunks;
+      chunks = chunks.slice(0, max_chunks);
+      if (chunks.length === 0) {
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              restorable: 0,
+              note: chunk_url
+                ? `当前标签页没有 URL 含 "${chunk_url}" 的 chunk（共采集到 ${allChunks.length} 个）`
+                : "当前标签页无 JS 资源记录——先刷新目标页，或用 get_js_chunks 确认采集情况"
+            }, null, 1)
+          }]
+        };
+      }
+
+      const projectRoot = resolveProjectRoot();
+      // 页面自身 origin（SSRF 判据用：**同源**请求放行——本地靶场/内网系统本身就是私网地址）
+      // 用 origin（scheme+host+port）而不是 hostname：`http://127.0.0.1:9999/x.js`
+      // 的 hostname 与页面相同但端口不同，那已经是跨源了，必须按 SSRF 处理。
+      let pageOrigin = "";
+      try { pageOrigin = new URL(String(chunks[0].url)).origin.toLowerCase(); } catch { /* 非法 URL 则留空 */ }
+      let root: string;
+      if (out_dir) {
+        root = path.resolve(projectRoot, out_dir);
+        const rel = path.relative(projectRoot, root);
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+          return { content: [{ type: "text", text: `out_dir 必须位于项目目录内。项目根: ${projectRoot}` }], isError: true };
+        }
+      } else {
+        let host = "unknown";
+        try { host = new URL(String(chunks[0].url)).hostname.replace(/[^a-z0-9.\-]/gi, "_"); } catch { /* 非法 URL 用 unknown */ }
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        root = path.resolve(projectRoot, "temp", "sourcemap", host, stamp);
+      }
+      fs.mkdirSync(root, { recursive: true });
+
+      type SmEntry = {
+        chunk: string; mapUrl: string;
+        status: "restored" | "degraded" | "not-leaked" | "failed" | "empty";
+        files?: number; bytes?: number; note?: string; sourceSample?: string[];
+      };
+      const entries: SmEntry[] = [];
+      const sampleFiles: Array<{ file: string; bytes: number }> = [];
+      const sampleSkipped: string[] = [];
+      let skippedSources = 0;
+      let totalFiles = 0;
+      let totalBytes = 0;
+      let truncated = false;
+
+      const CONC = 6;
+      for (let i = 0; i < chunks.length; i += CONC) {
+        await Promise.all(chunks.slice(i, i + CONC).map(async (c: any) => {
+          const cUrl = String(c?.url || "");
+          const chunkName = cUrl.split("/").pop() || "chunk.js";
+          // 剥 query/hash 再拼 .map —— `index.js?v=1.map` 必然 404（与 96 号同一个坑）
+          const mapUrl = cUrl.replace(/[?#].*$/, "") + ".map";
+          try {
+            // SSRF 防护（审计 P2）：mapUrl 来自**页面资源清单**，目标站可控——
+            // 恶意页面放一个指向 http://127.0.0.1:PORT/x.js 的资源，服务端就会替它请求，
+            // 而服务端不受浏览器 PNA/CORS 限制 → 盲 SSRF / 内网端口探测。
+            //
+            // 判据是「**跨到**内网」，不是「目标是内网」：内网系统/本地靶场本身就是私网地址，
+            // 只要请求目标与**页面自身 origin** 完全同源就不构成 SSRF（否则本地测试会被全盘误杀）。
+            try {
+              const mu = new URL(mapUrl);
+              const mapOrigin = mu.origin.toLowerCase();
+              if (isBlockedHost(mu.hostname) && mapOrigin !== pageOrigin) {
+                entries.push({
+                  chunk: chunkName, mapUrl, status: "failed",
+                  note: `目标跨向内网/环回地址（${mapOrigin}，页面 origin 为 ${pageOrigin || "未知"}）——已拒绝请求，防止服务端替页面做 SSRF 探测`
+                });
+                return;
+              }
+            } catch (_e) {
+              entries.push({ chunk: chunkName, mapUrl, status: "failed", note: "mapUrl 无法解析" });
+              return;
+            }
+            const resp = await safeFetch(mapUrl, { redirect: "manual" }, 20000);
+            // 审计 P1：**403/429/5xx/3xx 都不是"没有泄露"，是"没探成"**。原实现一律记
+            // not-leaked，聚合 note 再说"全部探测成功，未发现可访问的 sourcemap"——
+            // 把 WAF 拦截 / 限流报成了安全结论。只有 404/410 才算"确认不存在"。
+            if (resp.status !== 200) {
+              const st = resp.status;
+              if (st === 404 || st === 410) {
+                entries.push({ chunk: chunkName, mapUrl, status: "not-leaked" });
+              } else if (st >= 300 && st < 400) {
+                const loc = String(resp.headers.get("location") || "");
+                entries.push({ chunk: chunkName, mapUrl, status: "failed", note: `HTTP ${st} 重定向到 ${loc || "(无 Location)"}——未跟随，属未验证` });
+              } else {
+                entries.push({ chunk: chunkName, mapUrl, status: "failed", note: `HTTP ${st}（401/403/429/5xx 常见于 WAF 或限流）——未验证，不等于不存在` });
+              }
+              return;
+            }
+            const ct = String(resp.headers.get("content-type") || "");
+            if (/html/i.test(ct)) { entries.push({ chunk: chunkName, mapUrl, status: "not-leaked", note: "返回 HTML（SPA fallback 或被 WAF 改写）" }); return; }
+            const declared = Number(resp.headers.get("content-length") || 0);
+            if (declared > SM_MAX_MAP_BYTES) { entries.push({ chunk: chunkName, mapUrl, status: "failed", note: `.map 声明体积超过 ${Math.round(SM_MAX_MAP_BYTES / 1048576)}MB 上限` }); return; }
+            // 流式读 + 字节上限 + 硬超时（审计 P1）：原实现 `resp.text()` 先读完再判体积，
+            // 完整 body 早已进内存；且 safeFetch 的 20s 定时器在拿到响应头后就 clearTimeout，
+            // text() 本身**没有超时**。gzip bomb / 伪 content-length 能打爆 MCP 进程。
+            const readRes = await readBodyCapped(resp, SM_MAX_MAP_BYTES, 20000);
+            if (readRes.timedOut) {
+              entries.push({ chunk: chunkName, mapUrl, status: "failed", note: "读取 .map 超时（20s，可能被慢速滴流拖住）" });
+              return;
+            }
+            if (readRes.tooBig) {
+              entries.push({ chunk: chunkName, mapUrl, status: "failed", note: `.map 实际体积超过 ${Math.round(SM_MAX_MAP_BYTES / 1048576)}MB 上限（已中断读取，未进内存）` });
+              return;
+            }
+            const body = readRes.text;
+            let map: any = null;
+            try { map = JSON.parse(body); } catch { entries.push({ chunk: chunkName, mapUrl, status: "not-leaked", note: "非 JSON（不是 sourcemap）" }); return; }
+            // 审计 P1：200 + JSON ≠ sourcemap。API/WAF 会返回 {"code":401} / {} 这类 JSON，
+            // 原实现把它归成 degraded 并解释为"未内联 sourcesContent / 构建配置导致"——
+            // 排查方向完全带偏。先按 96 号同一套结构判据确认它到底是不是 map。
+            const isMap = !!map && (map.version === 3 || Array.isArray(map.sources) || typeof map.mappings === "string");
+            if (!isMap) {
+              entries.push({
+                chunk: chunkName, mapUrl, status: "not-leaked",
+                note: `200 但不是 sourcemap（JSON 顶层键: ${Object.keys(map || {}).slice(0, 6).join(",") || "空"}）`
+              });
+              return;
+            }
+            const sources: any[] = Array.isArray(map?.sources) ? map.sources : [];
+            const contents: any[] = Array.isArray(map?.sourcesContent) ? map.sourcesContent : [];
+            const hasContent = contents.some((x: any) => typeof x === "string" && x.length > 0);
+            if (!hasContent) {
+              // 降级路径：只有文件名没有正文。如实说明，绝不把"列了清单"说成"还原成功"
+              entries.push({
+                chunk: chunkName, mapUrl, status: "degraded", files: 0,
+                note: `该 .map 未内联 sourcesContent，只能列出 ${sources.length} 个文件路径，拿不到源码正文`,
+                sourceSample: sources.slice(0, 40).map((x: any) => String(x))
+              });
+              return;
+            }
+            // 审计 P0（逃逸）：chunk 名是**页面可控**的——GET_JS_CHUNKS 只要求 URL 以 .js 结尾，
+            // 而 `/...js` 会被 URL 解析器原样保留。原实现只做字符替换，`...js` 去掉 `.js` 后
+            // 变成 `..`，于是 `path.resolve(root, '..')` 直接逃出 out_dir；更糟的是下面那句
+            // "二次校验"用的正是这个**已逃逸**的 chunkRoot，等于没校验。
+            // 若调用方传 out_dir="temp"（深度 1），chunkRoot 就是项目根 → sources 可写任意
+            // 项目相对路径（覆盖 package.json / mcp-server/src / .git/hooks），构成开发机代码执行链。
+            let chunkDir = chunkName.replace(/[^a-z0-9._-]/gi, "_").replace(/\.js$/i, "");
+            // 纯点、空、以点结尾、Windows 设备名 → 一律换安全名（设备名写入会被系统吞掉/改写，
+            // 却仍然 files++，造成 filesWritten 虚高）
+            if (!chunkDir || /^\.+$/.test(chunkDir) || /\.$/.test(chunkDir)
+                || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(chunkDir)) {
+              chunkDir = "chunk_unnamed";
+            }
+            const chunkRoot = path.resolve(root, chunkDir);
+            // 显式校验：chunkRoot 必须仍在 root 之下（不满足就整块跳过，绝不带着逃逸的根继续写）
+            if (chunkRoot === root || !chunkRoot.startsWith(root + path.sep)) {
+              entries.push({
+                chunk: chunkName, mapUrl, status: "failed",
+                note: `chunk 名 ${JSON.stringify(chunkName)} 清洗后仍会逃出输出目录，已跳过该 chunk`
+              });
+              return;
+            }
+            let files = 0;
+            let bytes = 0;
+            for (let k = 0; k < sources.length; k++) {
+              if (totalFiles >= SM_MAX_FILES || totalBytes >= SM_MAX_TOTAL_BYTES) { truncated = true; break; }
+              const content = contents[k];
+              if (typeof content !== "string" || content.length === 0) continue;
+              const cbytes = Buffer.byteLength(content, "utf8");
+              if (cbytes > SM_MAX_FILE_BYTES) continue;
+              // 审计 P1：单个 source 的异常不能拖垮整个 chunk——原实现整块在一个 try 里，
+              // 一个含 NUL 的 source（fs 会抛 ERR_INVALID_ARG_VALUE）就让后面的文件全不写，
+              // 且被 chunk 级 catch 记成 failed（本地 IO 错误伪装成网络失败）。
+              const relSrc = safeSourceRel(String(sources[k] || ""), k);
+              const abs = path.resolve(chunkRoot, relSrc);
+              // 二次校验：sanitize 之后仍必须落在本 chunk 目录内
+              if (abs !== chunkRoot && !abs.startsWith(chunkRoot + path.sep)) continue;
+              try {
+                fs.mkdirSync(path.dirname(abs), { recursive: true });
+                fs.writeFileSync(abs, content, "utf8");
+              } catch (fsErr: any) {
+                skippedSources++;
+                if (sampleSkipped.length < 10) sampleSkipped.push(String(sources[k] || "").slice(0, 120) + ' → ' + ((fsErr && fsErr.code) || (fsErr && fsErr.message) || 'write-error'));
+                continue;
+              }
+              files++; bytes += cbytes; totalFiles++; totalBytes += cbytes;
+              if (sampleFiles.length < 60) sampleFiles.push({ file: path.relative(root, abs).replace(/\\/g, "/"), bytes: cbytes });
+            }
+            // 审计 P0（假成功）：原实现无条件 push "restored"，于是 `{"sources":[],"sourcesContent":["x"]}`
+            // 或"全部源文件超限"这类情况会得到 restoredChunks=1 / filesWritten=0，
+            // note 还宣称"已还原…原始逻辑已恢复"——目标站一条 JSON 就能把 AI 引向不存在的源码。
+            // 只有真写出文件才算 restored；0 文件单列为 empty 并说明原因。
+            if (files > 0) {
+              entries.push({ chunk: chunkName, mapUrl, status: "restored", files, bytes });
+            } else {
+              const limitMb = Math.round(SM_MAX_FILE_BYTES / 1048576);
+              entries.push({
+                chunk: chunkName, mapUrl, status: "empty", files: 0, bytes: 0,
+                note: `有 sourcesContent 但没有任何文件写出（sources ${sources.length} 个，单文件上限 ${limitMb}MB，跳过 ${skippedSources} 个）——不是还原成功`
+              });
+            }
+          } catch (e: any) {
+            // 探测/下载本身失败 = 未知，既不算泄露也不算安全
+            entries.push({ chunk: chunkName, mapUrl, status: "failed", note: (e && e.message) || String(e) });
+          }
+        }));
+      }
+
+      const restored = entries.filter(e => e.status === "restored");
+      const degraded = entries.filter(e => e.status === "degraded");
+      const failed = entries.filter(e => e.status === "failed");
+      const empty = entries.filter(e => e.status === "empty");
+      const outRel = path.relative(projectRoot, root).replace(/\\/g, "/") || ".";
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            outDir: outRel,
+            absoluteOutDir: root,
+            chunksChecked: entries.length,
+            restoredChunks: restored.length,
+            degradedChunks: degraded.length,
+            emptyChunks: empty.length,
+            failedChunks: failed.length,
+            filesWritten: totalFiles,
+            bytesWritten: totalBytes,
+            skippedSources: skippedSources || undefined,
+            skippedSample: sampleSkipped.length ? sampleSkipped : undefined,
+            truncated: truncated || undefined,
+            entries,
+            sampleFiles: sampleFiles.length ? sampleFiles : undefined,
+            // 只在**真的写出文件**时给下一步指引——原有实现只要 restoredChunks>0 就给，
+            // 而 empty 状态下让 AI 去 Read 一个空目录，会把"目标站伪造的 map"变成假前提
+            next: totalFiles > 0
+              ? "用 Read 读 outDir 下的文件。优先看：src/router/*（隐藏/未注册路由）、src/api/*（接口定义 + 被注释掉的调试接口）、views 里同时出现 route.params/query 与 v-html/innerHTML 的组件（CSPT→XSS 候选，可接着跑 scan_cspt 并传 source_dir=outDir）"
+              : undefined,
+            note: totalFiles > 0
+              ? `已还原 ${totalFiles} 个源文件到 ${outRel}（${Math.round(totalBytes / 1024)}KB）——压缩产物里丢失的注释与原始逻辑已恢复${skippedSources > 0 ? `；另有 ${skippedSources} 个源文件因超限/非法路径被跳过` : ''}${truncated ? '；**已达上限，后续 chunk 未还原**' : ''}`
+              : (empty.length > 0
+                ? `${empty.length} 个 chunk 的 .map 有 sourcesContent 但**没有写出任何文件**（目标站可用一条空 sources 的 JSON 伪造"泄露"）——不是还原成功`
+                : (degraded.length > 0
+                  ? `${degraded.length} 个 chunk 的 .map 可访问但**未内联 sourcesContent**：只能拿到文件路径清单，拿不到源码正文（构建配置导致，属常见情况）`
+                  : (failed.length > 0
+                    ? `未还原到源码，且 ${failed.length}/${entries.length} 个 chunk 探测失败（超时/中断/限流）——属于**未验证**，不等于没有泄露`
+                    : "全部 chunk 均探测成功，未发现可访问的 sourcemap")))
+          }, null, 1)
+        }]
+      };
+    } catch (error: any) {
+      return { content: [{ type: "text", text: `sourcemap 还原失败: ${error.message}` }], isError: true };
+    }
+  }
+);
+
+// 98. 前端路由编码分裂（CSPT）+ 危险 sink 静态扫描（V4.9.47）
+// 背景：Vue Router v4 的 route.params / route.query 经 decodeURIComponent **解码**（`%2F` 变成真实 `/`，
+// `../` 也原样通过），而 route.path / fullPath 保持**编码**——同一 URL 两套视图，这就是编码分裂。
+// params/query 拼进 fetch URL 后再交给 v-html 渲染 = 客户端路径穿越 → XSS；
+// 拼进 router.push / location.href = 开放重定向。
+// 本工具只产出**静态靶点**（源点与 sink 的共现），动态验证交给调用方：
+// 改 URL 参数后看 get_network_requests 里实际请求的 URL 是否被穿越——这是最直接的证据。
+const CSPT_RULES: Array<{ id: string; re: RegExp; label: string; why: string }> = [
+  // ── 强源点：接收者明确是 route / router 一族（误报低，单独命中也有意义）
+  { id: "route-access", re: /(?:\broute\b|\$route|\brouter\b|\$router|useRoute\s*\(\s*\))\s*(?:\?\.)?\.\s*(?:params|query)\b/g,
+    label: "路由对象直接取值（强信号）", why: "route.params / route.query 已被 decodeURIComponent 解码，%2F 会变成真实斜杠" },
+  { id: "route-destructure", re: /(?:const|let|var)\s*\{[^}]{0,120}\}\s*=\s*(?:route\b|\$route|\brouter\b|\$router|useRoute\s*\()/g,
+    label: "从路由对象解构（强信号）", why: "Vue3 组合式 API 常用 `const { query } = route`；解构后变量名与路由无关，但值同样已解码（原实现完全漏掉这种形态）" },
+  // ── 弱源点：任意 .params/.query。压缩产物里接收者已改名，只能靠属性名，
+  //    因此会命中 axios.defaults.params / db.query() 这类噪音 —— 单独命中时只报 info。
+  { id: "params-query", re: /\.(?:params|query)\b/g,
+    label: "参数属性取值（弱信号）", why: "压缩后变量名丢失，只能靠属性名判断——可能是路由参数，也可能是普通对象字段" },
+  { id: "decode", re: /decodeURIComponent\s*\(|decodeURI\s*\(/g,
+    label: "显式解码", why: "对路由值再解一层，双编码（%252F）可绕过只过滤一次的校验" },
+  // ── sink（XSS 落点）
+  { id: "innerhtml", re: /\.innerHTML\s*=(?!=)/g,
+    label: "innerHTML 写入（v-html 编译产物）", why: "v-html 在编译产物里就是 innerHTML 赋值，是 XSS 的落点（`===` 已排除，避免把比较当赋值）" },
+  { id: "vhtml", re: /v-html\s*=/g, label: "v-html 指令（未压缩源码）", why: "运行时会把字符串写进 innerHTML" },
+  { id: "docwrite", re: /document\s*\.\s*write(?:ln)?\s*\(/g, label: "document.write", why: "直接解析 HTML 字符串，同样是 XSS 落点" },
+  // ── 重定向：都要求出现路由上下文，排除 list.push(row.query) / s.replace(a.params) 这类误报
+  { id: "push-query", re: /(?:\brouter\b|\$router|\broute\b|\$route)\s*\.\s*(?:push|replace)\s*\([^)]{0,160}\)|\.\s*(?:push|replace)\s*\(\s*\{[^}]{0,100}\b(?:query|params)\b/g,
+    label: "路由跳转携带 query/params", why: "route.query.redirect 直接进 router.push() = 开放重定向" },
+  { id: "href-query", re: /(?:location\s*\.\s*href\s*=|location\s*\.\s*(?:assign|replace)\s*\(|window\s*\.\s*open\s*\()[^;\n)]{0,140}\b(?:route|router|\$route|\$router)\b/g,
+    label: "跳转/开新窗口时携带路由参数", why: "location.href / location.assign / window.open 带 route.query = 开放重定向或 javascript: 协议利用（原实现只认 location.href 一种）" },
+  { id: "catchall", re: /\bpathMatch\b/g, label: "catch-all 路由（pathMatch）", why: "`:pathMatch(.*)*` 拆段后若 join 拼 URL，%2F 解码即形成路径穿越" }
+];
+
+type CsptHit = { rule: string; label: string; excerpt: string; offset: number; line: number; count?: number };
+
+// 把注释与字符串字面量的**内容**替换成空格（等长替换）：
+// 偏移与换行全部保持不变，所以 offset / line 仍能对回原文。
+// 为什么必须做：实测（审计用 node 跑过）`// route.params` 注释、`"route.query"` 字符串、
+// `axios.defaults.params` 都会被宽匹配命中——而还原出的源码**恰恰保留大量注释**，
+// 误报会直接把 AI 的判断带偏。
+function maskCommentsAndStrings(src: string): string {
+  let out = "";
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const c2 = i + 1 < n ? src[i + 1] : "";
+    if (c === "/" && c2 === "/") {
+      while (i < n && src[i] !== "\n") { out += " "; i++; }
+      continue;
+    }
+    if (c === "/" && c2 === "*") {
+      out += "  "; i += 2;
+      while (i < n && !(src[i] === "*" && i + 1 < n && src[i + 1] === "/")) {
+        out += src[i] === "\n" ? "\n" : " "; i++;
+      }
+      if (i < n) { out += "  "; i += 2; }
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      const q = c;
+      out += q; i++;
+      while (i < n) {
+        if (src[i] === "\\") { out += "  "; i += 2; continue; }
+        if (src[i] === q) { out += q; i++; break; }
+        out += src[i] === "\n" ? "\n" : " "; i++;
+      }
+      continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+
+function scanCsptText(text: string, maxHits = 120): CsptHit[] {
+  const out: CsptHit[] = [];
+  const isMinified = text.split("\n").length < 5 && text.length > 2000;
+  // 规则在**屏蔽后**的文本上匹配（注释/字符串内容已变空格），
+  // excerpt 仍从原文取（位置等长，能对回）。
+  const masked = maskCommentsAndStrings(text);
+  for (const r of CSPT_RULES) {
+    r.re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    let guard = 0;
+    while ((m = r.re.exec(masked)) !== null && guard < 40 && out.length < maxHits) {
+      guard++;
+      const start = Math.max(0, m.index - 90);
+      const end = Math.min(text.length, m.index + m[0].length + 90);
+      out.push({
+        rule: r.id,
+        label: r.label,
+        excerpt: text.slice(start, end).replace(/\s+/g, " "),
+        offset: m.index,
+        // 压缩文件单行 → 行号恒为 1，没有意义；用字符偏移定位
+        line: isMinified ? 1 : text.slice(0, m.index).split("\n").length
+      });
+      if (m[0].length === 0) r.re.lastIndex++;
+    }
+  }
+  // 同规则、位置相近（<200 字符）的命中合并成一条并计数——`route.params.x` 与
+  // `route.params.y` 会连着命中好几次，各自展开 90 字符窗口后 excerpt 几乎逐字重复，
+  // 不合并的话一个取值点能刷出 4 条噪音，把真正的跨规则线索淹掉。
+  const merged: CsptHit[] = [];
+  for (const h of out) {
+    const prev = merged.find(x => x.rule === h.rule && Math.abs(x.offset - h.offset) < 200);
+    if (prev) { prev.count = (prev.count || 1) + 1; continue; }
+    merged.push(h);
+  }
+  return merged;
+}
+
+function walkSourceFiles(dir: string, limit: number): string[] {
+  const acc: string[] = [];
+  const stack: string[] = [dir];
+  while (stack.length > 0 && acc.length < limit) {
+    const cur = stack.pop() as string;
+    let ents: fs.Dirent[] = [];
+    try { ents = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      if (acc.length >= limit) break;
+      const p = path.join(cur, e.name);
+      if (e.isDirectory()) {
+        if (e.name !== "node_modules" && e.name !== ".git") stack.push(p);
+      } else if (/\.(?:m?js|cjs|ts|vue|jsx|tsx)$/i.test(e.name)) {
+        acc.push(p);
+      }
+    }
+  }
+  return acc;
+}
+
+server.tool(
+  "scan_cspt",
+  "扫描前端路由**编码分裂**（CSPT：route.params/query 被 decodeURIComponent 解码，route.path 保持编码）与危险 sink 的共现点，产出可验证的靶点清单。Vue Router v4 是各框架里编码分裂最可利用的：`..%2F` 进 params 变成真实 `../`，拼进 fetch URL 即客户端路径穿越；配合 v-html 渲染 = XSS，配合 router.push/location.href = 开放重定向。**建议先跑 restore_sourcemap 再传 source_dir**——在原始源码上扫比在压缩 chunk 上扫准确得多（压缩后变量名丢失，只剩属性名可抓）。本工具只静态定位，动态验证用 get_network_requests 对比实际请求 URL。",
+  {
+    source_dir: z.string().optional().describe("已还原的源码目录（restore_sourcemap 的 outDir）。不传则扫已加载的 JS chunk（压缩产物，命中率较低）"),
+    max_chunks: z.number().int().min(1).max(200).optional().describe("未传 source_dir 时扫描的 chunk 上限（默认 20）"),
+    tab_id: z.number().int().optional().describe("目标标签页 ID（省略则用活动标签页）"),
+    hostname: z.string().optional().describe("目标 hostname（在该域名的标签页上执行）")
+  },
+  async ({ source_dir, max_chunks = 20, tab_id: tabId, hostname }) => {
+    try {
+      const files: Array<{ name: string; text: string }> = [];
+      let mode: "source_dir" | "chunks" = "chunks";
+
+      if (source_dir) {
+        const projectRoot = resolveProjectRoot();
+        const dir = path.resolve(projectRoot, source_dir);
+        const rel = path.relative(projectRoot, dir);
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+          return { content: [{ type: "text", text: `source_dir 必须位于项目目录内。项目根: ${projectRoot}` }], isError: true };
+        }
+        if (!fs.existsSync(dir)) {
+          return { content: [{ type: "text", text: `source_dir 不存在: ${dir}（先跑 restore_sourcemap）` }], isError: true };
+        }
+        mode = "source_dir";
+        for (const p of walkSourceFiles(dir, 2000)) {
+          try { files.push({ name: path.relative(dir, p).replace(/\\/g, "/"), text: fs.readFileSync(p, "utf8") }); } catch { /* 单个文件读失败不影响整体 */ }
+        }
+        if (files.length === 0) {
+          return { content: [{ type: "text", text: "source_dir 下没有可扫描的源码文件（.js/.ts/.vue/.jsx/.tsx）" }] };
+        }
+      } else {
+        const chunkList: any = await sendToBrowserRetry("GET_JS_CHUNKS", { maxChunks: max_chunks, tabId, hostname }, 30000);
+        const chunks: any[] = (Array.isArray(chunkList?.chunks) ? chunkList.chunks : []).slice(0, max_chunks);
+        if (chunks.length === 0) {
+          return { content: [{ type: "text", text: "当前标签页无 JS 资源记录——先刷新目标页；或先跑 restore_sourcemap 后用 source_dir 扫原始源码" }] };
+        }
+        for (const c of chunks) {
+          const got = await fetchChunkText(String(c?.url || ""));
+          if (got.code) files.push({ name: String(c.url).split("/").pop() || "chunk.js", text: got.code });
+        }
+      }
+
+      // 按文件聚合：同一文件里源点 + sink 共现，才是可验证的链
+      const findings: Array<{
+        file: string;
+        chain?: string;
+        severity: "high" | "medium" | "info";
+        hasSourcePoint: boolean;
+        hasSink: boolean;
+        rules: string[];
+        hits: CsptHit[];
+        verify?: string;
+      }> = [];
+
+      for (const f of files) {
+        const hits = scanCsptText(f.text);
+        if (hits.length === 0) continue;
+        const rules = Array.from(new Set(hits.map(h => h.rule)));
+        // 信号分层（本轮准确率改造）：强源点 = 接收者明确是 route/router 一族；
+        // 弱源点 = 只匹配到 .params/.query 属性名（压缩后变量名丢失，会命中普通对象字段）。
+        // 只有"强源点 + sink"才升 high；"弱源点 + sink"降 medium 并提示需人工确认——
+        // 原实现把两者一视同仁，于是 axios.defaults.params + 任意 innerHTML 就能刷出 high。
+        const hasStrongSrc = rules.includes("route-access") || rules.includes("route-destructure");
+        const hasWeakSrc = rules.includes("params-query") || rules.includes("decode");
+        const hasSourcePoint = hasStrongSrc || hasWeakSrc;
+        const hasSink = rules.includes("innerhtml") || rules.includes("vhtml") || rules.includes("docwrite");
+        const hasRedirect = rules.includes("push-query") || rules.includes("href-query");
+        let chain: string | undefined;
+        let severity: "high" | "medium" | "info" = "info";
+        let verify: string | undefined;
+
+        if (hasStrongSrc && hasSink) {
+          chain = "CSPT→XSS（路由参数 → fetch/拼接 → innerHTML）";
+          severity = "high";
+          verify = "把当前 URL 的参数换成编码后的穿越 payload（如 ?widgetId=..%2F..%2Fadmin），刷新后看 get_network_requests 里实际请求 URL 是否变成上跳路径；若接口回显内容被写进 innerHTML，即 XSS";
+        } else if (hasWeakSrc && hasSink) {
+          chain = "疑似 CSPT→XSS（弱源点 + sink，需人工确认）";
+          severity = "medium";
+          verify = "命中只是 `.params`/`.query` 属性名（压缩后接收者已改名），先确认这些取值真的来自路由：查该文件的 route 来源，或直接在 URL 上改参数看请求是否变化";
+        } else if (hasRedirect && hasSourcePoint) {
+          chain = "开放重定向（route.query/params → push / location.href / window.open）";
+          severity = "medium";
+          verify = "访问 <当前路由>?redirect=https://example.com（或 javascript:alert(1)），观察是否跳转/执行";
+        } else if (rules.includes("catchall") && hasSourcePoint) {
+          chain = "catch-all 路由 + 参数拼接（join 后可能穿越）";
+          severity = "medium";
+          verify = "对 catch-all 路由构造 /files/..%2F..%2Fetc%2Fpasswd 形态，看请求 URL 与响应";
+        } else if (hasStrongSrc) {
+          severity = "medium";
+          verify = "该文件明确读取了路由参数但未发现 sink——确认这些参数是否拼进 fetch/axios 的 URL（手动看上下文）";
+        } else if (hasWeakSrc) {
+          // 只有弱信号：多半是普通对象字段（axios.defaults.params / db.query()），不列为靶点
+          severity = "info";
+          verify = "仅命中 .params/.query 属性名，未发现路由上下文或 sink——大概率不是路由参数";
+        }
+
+        // 实战实测（某账号中心）：`chunk-vendors` 是**框架/第三方库的集合**——
+        // Vue Router 自身源码里就有 decodeURIComponent、params、innerHTML，
+        // 所以 vendor 文件命中 CSPT 规则是**必然的**，会把真实业务线索淹没。
+        // 处理：标注 isVendor 并降一级（high→medium / medium→info），且**不计入 chainsFound**。
+        const isVendor = /(^|\/)(chunk-vendors|vendors?|runtime|polyfills?|framework|lib)[.-]/i.test(f.name);
+        if (isVendor && chain) chain = '（框架/第三方库，多为框架自身实现）' + chain;
+        if (isVendor) severity = severity === 'high' ? 'medium' : 'info';
+
+        findings.push({
+          file: f.name, chain, severity, hasSourcePoint, hasSink, rules,
+          ...(isVendor ? { isVendor: true, vendorNote: '文件名形如 chunk-vendors/vendor/runtime/polyfill —— 命中多为框架自身代码，除非能定位到业务调用方，否则不要据此下结论' } : {}),
+          hits: hits.slice(0, 30),
+          verify
+        });
+      }
+
+      findings.sort((a, b) => {
+        const rank = { high: 0, medium: 1, info: 2 } as Record<string, number>;
+        return rank[a.severity] - rank[b.severity];
+      });
+
+      // vendor 命中不计入链条统计（框架自身的 params/解码不是业务攻击面）
+      const chains = findings.filter(f => f.chain && !(f as any).isVendor);
+      const high = findings.filter(f => f.severity === "high");
+      const vendorHits = findings.filter(f => (f as any).isVendor);
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            mode,
+            filesScanned: files.length,
+            filesWithHits: findings.length,
+            chainsFound: chains.length,
+            highRisk: high.length,
+            vendorHits: vendorHits.length || undefined,
+            findings: findings.slice(0, 40),
+            note: chains.length > 0
+              ? `发现 ${chains.length} 处源点+sink 共现（其中 ${high.length} 处可能构成 CSPT→XSS）。静态靶点**不是漏洞结论**——必须按 verify 做动态验证：改参数后抓实际请求 URL，能穿越才算成立；服务端回显被 v-html 渲染才是 XSS`
+              : (findings.length > 0
+                ? `命中 ${findings.length} 个文件但未形成完整链条（多为单独的参数取值）。注意：${mode === "chunks" ? "压缩产物里变量名已丢失，命中率天然偏低——先跑 restore_sourcemap 再传 source_dir 重扫会准得多" : "已扫原始源码，未发现源点与 sink 在同一文件共现；跨文件的调用链需人工顺着 import 追"}`
+                : "未命中任何 CSPT 相关模式。注意扫描范围：只看了已加载 chunk / 指定目录，未加载的懒加载模块与后端模板不在范围内")
+          }, null, 1)
+        }]
+      };
+    } catch (error: any) {
+      return { content: [{ type: "text", text: `CSPT 扫描失败: ${error.message}` }], isError: true };
     }
   }
 );

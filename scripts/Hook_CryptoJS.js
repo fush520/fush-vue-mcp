@@ -81,6 +81,20 @@
     let temp_apply = Function.prototype.apply;
 
     Function.prototype.apply = function () {
+        // 审计修复（P1，影响面比 Y9 大）：目标站反调试常做 `console.log = null` / 整体替换 console。
+        // 原实现里**所有日志都在 `return temp_apply.call(...)` 之前，且整段无 try/catch**——
+        // console 一被封，页面的每一次 apply 都抛 TypeError，CryptoJS 的加密/哈希整体崩，
+        // 表现就是"开了 Hook 之后登录/加密全挂"。用局部安全 console 遮蔽，
+        // 日志写不出去也绝不影响业务调用。
+        var console = (function () {
+            try {
+                if (typeof window !== "undefined" && window.console
+                    && typeof window.console.log === "function") {
+                    return window.console;
+                }
+            } catch (_) { /* 忽略：拿不到就用空实现 */ }
+            return { log: function () { }, warn: function () { }, error: function () { }, info: function () { } };
+        })();
         // CryptoJS 对称加密
         if (arguments.length === 2 && arguments[0] && arguments[1] && typeof arguments[1] === 'object' && arguments[1].length === 1 && hasEncryptProp(arguments[1][0])) {
             if (Object.hasOwn(arguments[0], "$super") && Object.hasOwn(arguments[1], "callee")) {

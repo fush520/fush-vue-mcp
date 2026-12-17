@@ -321,13 +321,13 @@
   {
     "id": "AntiAnti_Hook",
     "name": "反Hook检测",
-    "description": "V4.0新增（移植自上游）：绕过目标站点对 Function.prototype.toString 等 Hook 痕迹的检测（如 [native code] 检测），防止站点发现被 Hook 后触发反制逻辑。",
+    "description": "⚠️ 当前未生效（审计 M-11）：本脚本依赖 localStorage['Antidebug_breaker_Hooks'] 里的 hook 路径清单，而全项目**没有任何写入点**，initHook 首行即 return。设计上应由各 Hook 脚本在注入时把自身 hook 的路径注册进去，尚未实现。开启后不会报错、也不会有任何保护 —— 需要反 Hook 检测时请勿依赖本开关。",
     "category": "antidebug"
   },
   {
     "id": "hook_performance_now",
     "name": "performance.now",
-    "description": "V4.0新增（移植自上游）：固定 performance.now 返回值，绕过基于时间差的调试器检测反调试。",
+    "description": "⚠️ 当前未生效（审计 M-11 同族）：脚本按 hook 分类做初始化，但 manifest 里归在 antidebug 分类 → 收不到 HOOK_CONFIG_READY；且 scripts.json 未提供 fixed_variate/value 配置，即使初始化也会固定成 0。开启后不会生效。",
     "category": "antidebug"
   },
   {

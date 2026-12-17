@@ -73,6 +73,15 @@ function addNetworkRequest(request) {
     // 原实现每条请求一次 JSON.stringify + 一个 WS 帧 + server 侧满 1000 后每条复制 1000 元素数组。
 }
 
+// V4.9.51：完成时间/耗时（HAR time 与耗时排序用）——不改动既有字段语义，只追加 completedAt/duration
+function stampCompleted(entry) {
+    try {
+        const now = Date.now();
+        entry.completedAt = now;
+        if (typeof entry.timestamp === 'number') entry.duration = Math.max(0, now - entry.timestamp);
+    } catch (e) { /* 忽略 */ }
+}
+
 // 使用 chrome.webRequest 监听所有网络请求
 // webRequest 诊断计数（GET_PAGE_INFO 返回，定位回调是否触发/ResourceType 分布）
 const webRequestDiag = { seen: 0, captured: 0, types: {}, lastUrl: '', listenerRegisteredAt: Date.now() };
@@ -103,10 +112,25 @@ function formatWebRequestBody(body) {
         }
         // 原始体：ArrayBuffer 数组 → UTF-8 文本（JSON / 文本协议）
         if (Array.isArray(body.raw) && body.raw.length) {
-            const dec = new TextDecoder('utf-8');
+            // 审计 P0：**不能**用非 fatal 的 UTF-8 解码。非 fatal 会把非法字节静默变成 U+FFFD，
+            // 之后 toBurpFormat 按文本分支写 Content-Length —— 产出"看起来合法、字节与线上毫无关系"
+            // 的包（文件上传/protobuf/压缩体都会中招）。与 V4.9.17 修掉的"占位 body 算出伪 CL"同型。
+            // fatal:true 遇非法即判二进制；stream:true 处理跨分片的多字节字符
+            //（原实现逐片 decode(chunk) 不带 stream，跨片的 UTF-8 序列会被切坏成 U+FFFD）。
+            const dec = new TextDecoder('utf-8', { fatal: true });
             let text = '';
+            let binary = false;
             for (const chunk of body.raw) {
-                if (chunk && chunk.bytes) { try { text += dec.decode(chunk.bytes); } catch (_) { /* 非文本分片忽略 */ } }
+                if (!chunk || !chunk.bytes) continue;
+                try { text += dec.decode(chunk.bytes, { stream: true }); }
+                catch (_) { binary = true; break; }
+            }
+            if (!binary) {
+                try { text += dec.decode(); } catch (_) { binary = true; }
+            }
+            if (binary) {
+                // 带 `[ADB 二进制体` 标记返回：toBurpFormat 据此打 X-ADB-Body-Binary 且不写 CL
+                return `[ADB 二进制体: 无法按 UTF-8 解码（${body.raw.length} 个分片），已跳过正文]`;
             }
             if (!text) return null;
             // 同上：截断带标记（burp 侧据此打 X-ADB-Body-Truncated，避免"残缺包当完整包重放"）
@@ -157,6 +181,7 @@ chrome.webRequest.onCompleted.addListener(
             if (entry) {
                 entry.statusCode = details.statusCode;
                 entry.completed = true;
+                stampCompleted(entry);
                 schedulePersistBuffers();
             } else {
                 // 未命中（SW 重启后 Map 清空等）：退回线性查找补录
@@ -169,6 +194,7 @@ chrome.webRequest.onCompleted.addListener(
                 if (existing) {
                     existing.statusCode = details.statusCode;
                     existing.completed = true;
+                    stampCompleted(existing);
                     networkRequestIndex.set(details.requestId, existing);
                     schedulePersistBuffers();
                 }
@@ -222,6 +248,7 @@ chrome.webRequest.onErrorOccurred.addListener(
         if (entry) {
             entry.error = details.error;
             entry.completed = true;
+            stampCompleted(entry);
         } else {
             addNetworkRequest({
                 url: details.url,
@@ -400,11 +427,16 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 // 获取请求头配置
 async function getHeadersConfig() {
     return new Promise((resolve) => {
-        chrome.storage.local.get(['global_headers_groups', 'global_headers_data', 'current_headers_group', 'global_headers_last_error'], (result) => {
+        chrome.storage.local.get(['global_headers_groups', 'global_headers_data', 'current_headers_group', 'global_headers_last_error', 'global_headers_last_write'], (result) => {
             const groups = result.global_headers_groups || [];
             const data = result.global_headers_data || {};
             const currentGroupId = result.current_headers_group || null;
             const lastError = result.global_headers_last_error || null;
+            // 本轮审计 P1：最近一次**成功**写入的真实结果（applied/skipped）。
+            // 为什么需要它：7 个调用点都是 `applyGlobalHeaders(...).catch()` fire-and-forget，
+            // 工具返回的 success 只代表"组已切换"，**不代表 DNR 真写进去了**；
+            // 有了这个字段，调用方能查"实际生效几条、哪几条因非法被跳过"。
+            const lastWrite = result.global_headers_last_write || null;
 
             // 构建完整的配置信息
             const config = {
@@ -424,6 +456,17 @@ async function getHeadersConfig() {
                     count: lastError.count,
                     message: lastError.message,
                     hint: '最近一次请求头规则写入失败：配置已保存但**未生效**，请检查头名/值是否合法（如含空格、非法字符或为浏览器保留头）'
+                } : null,
+                // 最近一次**成功写入**的真实情况：applied 是真正进了 DNR 的条数，
+                // skipped 是被 RFC7230 校验剔除的非法项。二者都为空表示还没写过。
+                lastWrite: lastWrite ? {
+                    at: new Date(lastWrite.at).toISOString(),
+                    applied: lastWrite.applied,
+                    skipped: lastWrite.skipped || [],
+                    ...(lastWrite.skipped && lastWrite.skipped.length ? {
+                        warning: `有 ${lastWrite.skipped.length} 条请求头因不合法**未写入 DNR**（UI 里仍显示，但实际不发）：`
+                            + lastWrite.skipped.map(s => `${s.name || '(空名)'}：${s.reason}`).join('；')
+                    } : {})
                 } : null
             };
 

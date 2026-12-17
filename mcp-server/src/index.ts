@@ -20,6 +20,8 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { createServer as createHttpServer } from "node:http";
 import { createConnection as netConnect } from "node:net";
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { z } from "zod";
 import { WebSocketServer, WebSocket } from "ws";
 import {browserState, browserClient, pendingRequests, WS_PORT, HTTP_PORT, wsPortRetries, resolveWsReady, wsReady, probePortInUse, handleWsPortConflict, wss, currentPort, serverHeartbeat, initWebSocketServer, rejectAllPending, handleBrowserMessage, BROWSER_WAIT_TIMEOUT, BROWSER_WAIT_INTERVAL, isBrowserConnected, waitForBrowser, sendToBrowserRetry, SIDE_EFFECT_CMDS, isSideEffectCommand, sendToBrowser } from "./transport.js";
@@ -69,6 +71,7 @@ import { register_scripts_tools } from "./tools/scripts.js";
 import { register_crypto_tools } from "./tools/crypto.js";
 import { register_quick_tools } from "./tools/quick.js";
 import { register_debug_tools } from "./tools/debug.js";
+import { resolveCapSelection, installToolSurface, loadCapsData } from "./tool-caps.js";
 
 
 
@@ -76,7 +79,13 @@ import { register_debug_tools } from "./tools/debug.js";
 // V4.9.38：服务端版本单一事实源——MCP serverInfo 与 /health 共用。
 // 版本六处之一定义在这里（tool_findings.js 的 --check 会校验它）；
 // 改版本时只改这一处 + manifest/package/README/dist（build 生成）。
-const SERVER_VERSION = "4.9.46";
+const SERVER_VERSION = "4.9.51";
+// V4.9.51：与 tools/page.ts 的 PROJECT_ROOT 同口径（bundle 入口 __dirname = mcp-server/dist → 上两级为项目根）
+const PROJECT_ROOT = (() => { try { return path.resolve(__dirname, "..", ".."); } catch { return process.cwd(); } })();
+
+// V4.9.51：工具面控制（默认全量；--caps / ADB_CAPS 选分组；--slim / ADB_SLIM 压缩工具描述）
+const CAP_SELECTION = resolveCapSelection();
+let toolSurfaceInfo: { total: number; registered: number; skipped: number; slimmed: number; paramsSlimmed: number; caps: string | null; slim: boolean } | null = null;
 
 // V4.9：工厂化——每个 MCP 会话持有独立 McpServer 实例（stdio 单会话 / HTTP 多会话），
 // 共享模块级 browserState 与浏览器 WebSocket 桥；解决多个 AI 客户端抢 9527 单例的问题。
@@ -88,6 +97,9 @@ function createServer(): McpServer {
         version: SERVER_VERSION
     });
 
+    // V4.9.51：接管 server.tool（必须在 register_* 之前）——按 --caps 过滤、按 --slim 压描述
+    const surface = installToolSurface(server, CAP_SELECTION);
+
     // ============== 工具注册（按域分文件，见 tools/*.ts） ==============
 register_page_tools(server);
 register_vue_tools(server);
@@ -97,6 +109,90 @@ register_scripts_tools(server);
 register_crypto_tools(server);
 register_quick_tools(server);
 register_debug_tools(server);
+
+    // V4.9.51：doctor 诊断工具（服务端 + 扩展 + 环境一次看全）
+    server.tool(
+        "doctor",
+        "诊断当前 MCP 服务与浏览器扩展状态（V4.9.51）：服务版本/pid/工具面（--caps/--slim 生效情况）、浏览器 WS 连接、扩展版本与权限/关键 API（downloads 等）、标签页概况、ADB_FILE_ROOT 白名单、已知问题与建议。一次调用排查“为什么工具不生效/版本没更新/权限缺失”",
+        {
+            tab_id: z.number().int().optional().describe("可选：标签页 ID（仅回显，不改变诊断范围）"),
+            hostname: z.string().optional().describe("可选：hostname（仅回显，不改变诊断范围）")
+        },
+        async () => {
+            const checks: any[] = [];
+            const problems: string[] = [];
+            const warnings: string[] = [];
+            let ok = true;
+            const add = (name: string, level: "info" | "warn" | "fail", passed: boolean, detail: string) => {
+                checks.push({ name, level, ok: !!passed, detail });
+                if (level === "fail" && !passed) { ok = false; problems.push(`${name}: ${detail}`); }
+                if (level === "warn" && !passed) warnings.push(`${name}: ${detail}`);
+            };
+            const mode = (process.argv.includes("--http") || process.env.MCP_HTTP === "1") ? "http" : "stdio";
+            const serverInfo: any = {
+                version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.round(process.uptime()), mode,
+                wsPort: currentPort, httpPort: HTTP_PORT, browserConnected: browserState.connected,
+                activeSessions: httpSessions.size, pendingRequests: pendingRequests.size,
+                toolSurface: toolSurfaceInfo, caps: CAP_SELECTION.caps ? CAP_SELECTION.caps.join(",") : "all", slim: CAP_SELECTION.slim
+            };
+            add("mcp-server", "info", true, `v${SERVER_VERSION} pid=${process.pid} mode=${mode}`);
+            add("browser-ws", "fail", !!browserState.connected, browserState.connected ? `已连接（ws 端口 ${currentPort}）` : `浏览器扩展未连接（ws 端口 ${currentPort}）——确认 Edge 开着、扩展已加载并启用`);
+            let ext: any = null;
+            try {
+                ext = await sendToBrowser("GET_DIAGNOSTICS", {}, 5000);
+            } catch (e: any) {
+                ext = { error: String((e && e.message) || e).slice(0, 200) };
+            }
+            if (ext && !ext.error) {
+                add("extension", "fail", true, `${ext.extension?.name || "?"} v${ext.extension?.version || "?"}（manifest v${ext.extension?.manifestVersion || "?"}）`);
+                const verOk = String(ext.extension?.version || "") === SERVER_VERSION;
+                add("version-match", "warn", verOk, verOk ? `扩展与 MCP 服务同为 v${SERVER_VERSION}` : `扩展 v${ext.extension?.version} ≠ MCP 服务 v${SERVER_VERSION}——请重载扩展（reload_extension）或重启服务`);
+                const permList: string[] = (ext.permissions && ext.permissions.permissions) || [];
+                const required = ["storage", "scripting", "tabs", "cookies", "debugger", "webRequest"];
+                const missingPerms = required.filter(p => !permList.includes(p));
+                add("permissions-core", "fail", missingPerms.length === 0, missingPerms.length ? `缺少权限: ${missingPerms.join(", ")}` : `核心权限齐全（${required.join(", ")}）`);
+                const dl = !!(ext.apis && ext.apis.downloads);
+                add("downloads-permission", "warn", dl, dl ? "downloads 权限已生效（get_downloads 可用）" : "downloads 权限未生效（get_downloads 不可用）——重载扩展；若仍缺失检查 manifest.permissions");
+                add("tabs", "info", (ext.tabs?.count || 0) > 0, `标签页 ${ext.tabs?.count || 0} 个（http(s) ${ext.tabs?.httpCount || 0} 个）；活动: ${(ext.tabs?.active || []).map((t: any) => String(t.url || "").slice(0, 80)).join(" | ") || "无"}`);
+            } else {
+                add("extension", "fail", false, `扩展自检失败: ${(ext && ext.error) || "未知错误"}`);
+            }
+            let fileRoot: any = { active: false };
+            const frRaw = String(process.env.ADB_FILE_ROOT || "").trim();
+            if (frRaw) {
+                // V4.9.51 修复：与 resolveSafeUserPath 同一根（项目根），不再用 process.cwd()（原生启动器 cwd=mcp-server 时会错位）
+                const fr = path.isAbsolute(frRaw) ? path.resolve(frRaw) : path.resolve(PROJECT_ROOT, frRaw);
+                let exists = false; try { exists = fs.existsSync(fr); } catch (e) { exists = false; }
+                fileRoot = { active: true, configured: frRaw, resolved: fr, exists };
+                add("file-root", "warn", exists, exists ? `ADB_FILE_ROOT=${fr}（file_path 仅允许该目录内）` : `ADB_FILE_ROOT=${fr} 不存在——file_path 会被拒绝，请创建目录或修正环境变量`);
+            } else {
+                add("file-root", "info", true, "未设置 ADB_FILE_ROOT（file_path 无白名单限制——默认兼容旧行为；防提示注入建议设置）");
+            }
+            add("tool-surface", "info", true, toolSurfaceInfo ? `${toolSurfaceInfo.registered}/${toolSurfaceInfo.total} 工具（caps=${toolSurfaceInfo.caps || "all"}${toolSurfaceInfo.slim ? `，slim=on（工具描述 ${toolSurfaceInfo.slimmed} + 参数描述 ${toolSurfaceInfo.paramsSlimmed} 压缩）` : ""}）` : "工具面信息尚未初始化（尚无 MCP 会话）");
+            return {
+                content: [{ type: "text", text: JSON.stringify({ ok, version: SERVER_VERSION, server: serverInfo, extension: (ext && !ext.error) ? ext : { error: (ext && ext.error) || null }, fileRoot, checks, problems, warnings, hints: problems.length ? ["按 problems 逐项修复后重跑 doctor；版本不一致时先 build → 重启服务 → reload_extension"] : ["一切正常；若单个工具异常，看该工具返回体中的 note/warning/actionVerify"] }, null, 1) }]
+            };
+        }
+    );
+
+    // 启动日志只在首个 server 实例打印一次（stdout 留给 stdio 协议，日志走 stderr）
+    if (!toolSurfaceInfo) {
+        const total = surface.registered.length + surface.skipped.length;
+        toolSurfaceInfo = {
+            total,
+            registered: surface.registered.length,
+            skipped: surface.skipped.length,
+            slimmed: surface.slimmed,
+            paramsSlimmed: surface.paramsSlimmed,
+            caps: CAP_SELECTION.caps ? CAP_SELECTION.caps.join(",") : null,
+            slim: CAP_SELECTION.slim
+        };
+        if (CAP_SELECTION.caps || CAP_SELECTION.slim) {
+            console.error(`[MCP] 工具面: ${surface.registered.length}/${total} 工具${CAP_SELECTION.caps ? `（caps=${CAP_SELECTION.caps.join(",")}）` : ""}${CAP_SELECTION.slim ? `；slim 压缩 ${surface.slimmed} 条工具描述 + ${surface.paramsSlimmed} 个参数描述` : ""}；可用分组: ${Object.keys(loadCapsData().groups || {}).join(", ")}`);
+        } else {
+            console.error(`[MCP] 工具面: 全量 ${surface.registered.length} 工具（未启用 --caps/--slim）`);
+        }
+    }
 
 return server;
 }
@@ -188,6 +284,10 @@ async function startHttpMcpServer(): Promise<void> {
         // V4.9.46（审计 A4）：无状态降级累计次数——客户端旧 session 失效后每次 tools/call 都会
         // 走无状态路径（每次重建 94 工具 server）。这个计数可观测"是否一直在降级"。
         statelessFallbacks,
+        // V4.9.51：工具面（--caps/--slim 生效情况；便于客户端/诊断一眼看出"只暴露了哪些分组"）
+        tools: toolSurfaceInfo ? toolSurfaceInfo.registered : null,
+        caps: CAP_SELECTION.caps ? CAP_SELECTION.caps.join(",") : "all",
+        slim: CAP_SELECTION.slim,
         mode: 'http'
       }));
       return;

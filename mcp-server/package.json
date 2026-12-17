@@ -1,7 +1,7 @@
 {
   "name": "fush-vue-mcp",
-  "version": "4.9.46",
-  "description": "Fush Vue MCP Server —— Vue 逆向 / 反调试 / Hook / 越权扫描的 MCP 集成（94 个工具）",
+  "version": "4.9.51",
+  "description": "Fush Vue MCP Server —— Vue 逆向 / 反调试 / Hook / 越权扫描的 MCP 集成（104 个工具）",
   "private": true,
   "main": "dist/index.bundle.cjs",
   "type": "module",

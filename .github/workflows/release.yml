@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build release assets
+        run: |
+          set -euo pipefail
+          V="${GITHUB_REF_NAME#v}"
+          command -v zip >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zip; }
+          rm -rf dist-pkg && mkdir -p dist-pkg/ext
+          for f in background.js content.js install-native-launcher.bat LICENSE.md manifest.json mcp-client*.js native-host.cmd native-launcher.cjs native-messaging-host.json.template README.md SKILL.md CHANGELOG.public.md scripts.json start-http.vbs; do
+            cp "$f" dist-pkg/ext/
+          done
+          for d in icons image popup scripts; do
+            cp -r "$d" dist-pkg/ext/
+          done
+          ( cd dist-pkg/ext && zip -q -r "../../fush-extension-v${V}.zip" * )
+          git archive --format=zip --prefix="fush-vue-mcp-v${V}/" -o "fush-source-v${V}.zip" HEAD
+          ls -lh "fush-extension-v${V}.zip" "fush-source-v${V}.zip"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          V="${GITHUB_REF_NAME#v}"
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Fush Vue MCP v${V}" \
+            --notes-file .github/release-notes.md \
+            "fush-extension-v${V}.zip" \
+            "fush-source-v${V}.zip"

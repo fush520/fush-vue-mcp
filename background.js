@@ -376,6 +376,29 @@ chrome.storage.onChanged.addListener(async (changes, namespace) => {
 
 // 监听来自 content script 的消息
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    // ⚠️ 安全（审计 P0，本次审计最严重一条）：content script 的 payload **不可信**。
+    // 成因：content.js 的 flushPendingUplink 会从页面可写的 localStorage 补推积压消息，
+    // 因此任意网站都能借这条通道向 SW 发消息。下面这些是**扩展特权操作**：
+    //   clear_mode_scripts        → 关掉所有 hook（让被测站摆脱监控）
+    //   UPDATE_GLOBAL_HEADERS     → 往 DNR 写任意请求头，含 Authorization（凭据污染/外发）
+    //   update_scripts_registration → 改注入脚本注册面
+    // 只接受**扩展页**发起：popup / mcp-client 分片的 sender.tab 为空，url 是 chrome-extension://；
+    // content script 的 sender.tab 必存在。来自 content script 的一律拒绝并留痕。
+    // （mcp-client 分片与 background 同处 SW 全局作用域，调 updateGlobalHeaders 是直接函数调用，
+    //   不经过本监听器，因此不受影响。）
+    const PRIVILEGED_TYPES = new Set([
+        'clear_mode_scripts', 'UPDATE_GLOBAL_HEADERS', 'update_scripts_registration'
+    ]);
+    if (message && typeof message.type === 'string' && PRIVILEGED_TYPES.has(message.type)) {
+        const fromTab = !!(sender && sender.tab);
+        if (fromTab) {
+            console.warn('[AntiDebug] 拒绝来自网页内容的特权消息:', message.type,
+                (sender.tab && sender.tab.url) || '');
+            try { sendResponse({ success: false, error: 'privileged-message-rejected: 该命令只能由扩展页（popup / MCP 分片）发起，不接受网页内容转发的特权操作' }); } catch (e) { /* 通道可能已关 */ }
+            return false;
+        }
+    }
+
     // 🔧 新增：处理清理旧模式脚本的请求
     if (message.type === 'clear_mode_scripts') {
         clearModeScripts(message.clearGlobalMode);
@@ -387,11 +410,45 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'UPDATE_GLOBAL_HEADERS') {
         // V4.9.24：**透传作用域**——popup 发来的 targetDomains 原被整个丢掉，于是从 UI 改的头
         // 永远是"全站注入"（这条链与 mcp-client 的 applyGlobalHeaders 是两条独立入参路径，都要通）
-        updateGlobalHeaders(message.headers, message.targetDomains);
-        // 更新扩展图标徽章显示请求头数量
-        updateHeadersBadge(message.headers ? message.headers.length : 0);
-        sendResponse({success: true});
-        return false;   // V4.9.11（验收修复 B10）：已同步响应，必须返回 false——return true 会保持通道开放等一个永不到来的响应
+        //
+        // ⚠️ 本轮审计 P1（有实际危害）：原实现是 fire-and-forget——不 await 就回 success:true，
+        // 徽章还按**入参条数**更新。而 DNR 的 updateDynamicRules 是**原子提交**：
+        // 只要一条非法头（Name 里粘了整行 "Content-Type: application/json"、名字含空格/冒号、
+        // 值里带 CR/LF），**整批被拒、旧规则原样保留** → UI 显示"已改"、实际仍在发上一组
+        // （常含 Authorization/Cookie）。既是"输出说谎"，也是凭据按旧作用域继续外发。
+        // 现在：await 真实结果；**成功才更新徽章**；失败写 global_headers_last_error（与 MCP 路径同键）。
+        (async () => {
+            try {
+                const res = await updateGlobalHeaders(message.headers, message.targetDomains);
+                const applied = (res && typeof res.applied === 'number')
+                    ? res.applied
+                    : (Array.isArray(message.headers) ? message.headers.length : 0);
+                try { await chrome.storage.local.set({ global_headers_last_error: null }); } catch (e) { /* 忽略 */ }
+                updateHeadersBadge(applied);
+                sendResponse({
+                    success: true,
+                    applied,
+                    ...(res && Array.isArray(res.skipped) && res.skipped.length ? { skipped: res.skipped } : {})
+                });
+            } catch (e) {
+                const errMsg = String((e && e.message) || e);
+                try {
+                    await chrome.storage.local.set({
+                        global_headers_last_error: {
+                            at: Date.now(),
+                            count: Array.isArray(message.headers) ? message.headers.length : 0,
+                            message: errMsg,
+                            source: 'popup'
+                        }
+                    });
+                } catch (e2) { /* 忽略 */ }
+                sendResponse({ success: false, error: errMsg });
+            }
+        })();
+        // ⚠️ 注意：这里**必须** return true。V4.9.11 的 B10 注释写的是"已同步响应必须 return false"——
+        // 那条针对的是当时的同步实现；现在改成异步回包，return false 会让通道提前关闭、
+        // sendResponse 变成"通道已关"的静默失败（正是本次要修的那类假成功）。
+        return true;
     }
     
     // 🆕 处理脚本注册更新请求（支持全局模式）
@@ -735,7 +792,10 @@ async function updateGlobalHeaders(headers, targetDomains) {
 async function doUpdateGlobalHeaders(headers, targetDomains) {
     const hasHeaders = headers && headers.length > 0;
 
-    console.log('[AntiDebug] updateGlobalHeaders 被调用, headers:', JSON.stringify(headers));
+    // 审计补充：原实现把 header **全量 JSON** 打进 SW 控制台（含 Authorization/Cookie 明文），
+    // 与 popup 侧 V4.9.38 的脱敏口径冲突——只留名字与条数。
+    console.log('[AntiDebug] updateGlobalHeaders 被调用，条数:', Array.isArray(headers) ? headers.length : 0,
+        '名字:', (Array.isArray(headers) ? headers.map(h => h && h.name).filter(Boolean).join(', ') : '') || '(空)');
 
     // 使用 declarativeNetRequest API（和 ModHeader 一样）
     try {
@@ -756,15 +816,37 @@ async function doUpdateGlobalHeaders(headers, targetDomains) {
             .filter(d => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(d));
 
         const addRules = [];
+        const skipped = [];
+        let appliedCount = 0;   // 真实参与写入的头数量（供上层如实回包，而不是用入参条数）
         if (hasHeaders) {
-            const validHeaders = headers.filter(h => h.name && h.name.trim());
+            // ⚠️ 本轮审计 P1：RFC7230 校验。DNR 的 updateDynamicRules 是**原子**提交——
+            // 一条非法头会让**整批 addRules 被拒**，而旧规则原样保留（UI 却显示"已保存"）。
+            // 实测常见触发：把 `Content-Type: application/json` 整行粘进 Name、名字含空格/冒号、
+            // 值里带 CR/LF（复制 Cookie 时很常见）。
+            // 策略：非法项**单独剔除并上报**（不毒化整批），合法项照常写入。
+            const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+            const validHeaders = [];
+            for (const h of headers) {
+                const nm = String((h && h.name) || '').trim();
+                const val = String((h && h.value) == null ? '' : h.value);
+                if (!nm) { skipped.push({ name: '', reason: '头名为空' }); continue; }
+                if (!HEADER_NAME_RE.test(nm)) {
+                    skipped.push({ name: nm.slice(0, 60), reason: '头名非法（RFC7230 token：不含空格/冒号/引号/中文）' });
+                    continue;
+                }
+                if (/[\r\n\x00]/.test(val)) {
+                    skipped.push({ name: nm.slice(0, 60), reason: '值含 CR/LF/NUL（DNR 会拒绝，且可能造成头注入）' });
+                    continue;
+                }
+                validHeaders.push({ name: nm, value: val });
+            }
 
             if (validHeaders.length > 0) {
                 // 为每个请求头创建操作
                 const requestHeaders = validHeaders.map(h => ({
-                    header: h.name.trim(),
+                    header: h.name,
                     operation: 'set',
-                    value: h.value || ''
+                    value: h.value
                 }));
 
                 const condition = {
@@ -788,6 +870,7 @@ async function doUpdateGlobalHeaders(headers, targetDomains) {
                     },
                     condition
                 });
+                appliedCount = requestHeaders.length;
             }
         }
 
@@ -806,6 +889,13 @@ async function doUpdateGlobalHeaders(headers, targetDomains) {
         } else {
             console.log('[AntiDebug] 已清除所有请求头规则');
         }
+
+        // 如实返回本次真实写入情况：applied = 参与写入的合法头数量；skipped = 被剔除的非法项
+        // （上层据此回包与更新徽章——原实现用的是"入参条数"，非法项会虚高）
+        if (skipped.length > 0) {
+            console.warn('[AntiDebug] ⚠️ 以下请求头因不合法被跳过（未写入 DNR）:', skipped.map(s => `${s.name || '(空)'}: ${s.reason}`).join(' | '));
+        }
+        return { applied: appliedCount, skipped };
     } catch (error) {
         console.error('[AntiDebug] ❌ declarativeNetRequest 失败:', error.message, error.stack);
         // V4.9.11（验收修复 A2）：**向上抛出**——原实现只打日志就结束，调用方（applyGlobalHeaders）

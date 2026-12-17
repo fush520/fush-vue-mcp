@@ -9,8 +9,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Chrome-Extension-green?logo=googlechrome" alt="Chrome Extension">
-  <img src="https://img.shields.io/badge/Version-4.9.46-blue" alt="Version">
-  <img src="https://img.shields.io/badge/MCP-94_Tools-purple" alt="MCP Tools">
+  <img src="https://img.shields.io/badge/Version-4.9.51-blue" alt="Version">
+  <img src="https://img.shields.io/badge/MCP-100_Tools-purple" alt="MCP Tools">
   <img src="https://img.shields.io/badge/Platform-Windows-0078d4" alt="Platform">
 </p>
 
@@ -21,8 +21,8 @@
 **Fush Vue MCP** 是一款聚焦 **Vue 前端逆向** 与 **Web 安全测试** 的工具，由两部分组成：
 
 - 🧩 **Chrome 扩展**：反调试绕过、API Hook、Vue 路由 / 权限分析、请求头改包、抓包与加密参数捕获
-- 🤖 **MCP 服务端**：**94 个工具**，让 AI（Claude / Codex 等支持 MCP 的客户端）直接操作浏览器
-  —— 点击 / 输入 / 拖拽 / 上传 / 环境模拟 / 截图 / 抓包 / 读源码 / 越权扫描
+- 🤖 **MCP 服务端**：**104 个工具**，让 AI（Claude / Codex 等支持 MCP 的客户端）直接操作浏览器
+  —— 点击 / 输入 / 拖拽 / 上传 / 环境模拟 / 截图 / 抓包 / 读源码 / 越权扫描 / HAR 导出 / 下载捕获 / 长任务 job
 
 > 🧠 **定位**：AI 的 Web 漏洞挖掘副驾，不是扫描器。工具的输出是给 AI 的**分诊原料**，不是最终结论
 > —— 扫描器会漏掉的逻辑漏洞 / 越权组合 / 业务缺陷，才是它的价值所在。
@@ -60,12 +60,13 @@
 
 ModHeader 式能力：新增 / 修改 / 删除 / 分组 / 导入导出 / 按站点作用域控制。
 
-### 🤖 MCP 集成（94 个工具）
+### 🤖 MCP 集成（104 个工具）
 
-- **浏览器操作**：点击 / 输入 / 拖拽（含滑块验证码）/ 上传文件 / 环境模拟（UA / 视口 / 时区 / 地理 / 限速）/ 截图
+- **浏览器操作**：点击 / 输入 / 可信键盘组合键 / 拖拽（含滑块验证码与原生 HTML5 DnD）/ 上传文件（含自定义上传按钮拦截）/ open shadow DOM / 多选下拉 / 弹窗处理 / 环境模拟（UA / 视口 / 平台 / 离线限速；时区受 CDP 限制、地理为页面级 shim）/ 截图
 - **侦察与抓包**：网络请求 / Cookie / Storage / DOM / JS chunk 源码 / 页面性能
 - **安全测试**：越权批量验证 / 敏感数据扫描 / 加密分析 / 反调试清障
 - **多标签 / 多客户端**：`tab_id` / `hostname` 三级解析；HTTP 模式下一个服务实例服务多个 AI 会话
+- **取证与诊断**：HAR 1.2 导出 / 下载记录 / `doctor` 一键诊断；`--caps`/`--slim` 按需裁剪工具面（可选，默认全量）
 
 ## 📥 下载安装
 
@@ -73,14 +74,14 @@ ModHeader 式能力：新增 / 修改 / 删除 / 分组 / 导入导出 / 按站�
 
 ### ① 安装扩展
 
-1. 到 [Releases](https://github.com/fush520/fush-vue-mcp/releases) 下载 **`fush-extension-v4.9.44.zip`** 并解压
+1. 到 [Releases](https://github.com/fush520/fush-vue-mcp/releases) 下载 **`fush-extension-v4.9.51.zip`** 并解压
 2. 打开 `edge://extensions`（Chrome 是 `chrome://extensions`）→ 开启「**开发者模式**」
 3. 点「**加载已解压的扩展程序**」→ 选择解压出来的目录（含 `manifest.json` 的那一层）
 4. 扩展 ID 由 `manifest.key` 固定：`gehffcnnfpebmbemfnkoflchkobghjeh`
 
 ### ② 配置 MCP（可选，但推荐）
 
-1. 下载 **`fush-source-v4.9.44.zip`** 并解压
+1. 下载 **`fush-source-v4.9.51.zip`** 并解压
 2. 安装服务端依赖（会自动构建）：
 
    ```bash

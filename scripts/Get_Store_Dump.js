@@ -36,7 +36,9 @@
                 type: 'STORE_DUMP_DATA',
                 source: 'store-dump-script',
                 data: payload,
-                timestamp: Date.now()
+                timestamp: Date.now(),
+                // 本轮 P1：带 per-load token（store dump 里有页面自身 token，伪造价值高）
+                tk: (function () { try { return localStorage.getItem('__adb_uplink_tk__') || undefined; } catch (e) { return undefined; } })()
             }, '*');
             return true;
         } catch (e) {

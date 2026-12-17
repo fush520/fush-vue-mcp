@@ -15,6 +15,8 @@
 
     const SCRIPT_ID = 'hook_websocket';
     const MAX_FRAME_LEN = 2048; // 单帧截断：防止大帧撑爆缓冲
+    // 本轮 P1：content script 的 per-load 上报 token（读到才缓存，避免每帧读 localStorage）
+    let _uplinkTk = null;
 
     function clear_Antidebug(id) {
         localStorage.removeItem("Antidebug_breaker_" + id + "_flag");
@@ -31,7 +33,10 @@
             window.postMessage({
                 type: 'WS_FRAME_DATA',
                 source: 'ws-monitor-script',
-                data: Object.assign(base, data)
+                data: Object.assign(base, data),
+                // 本轮 P1：带 per-load token（WS 帧常含鉴权/明文，伪造会直接污染结论）。
+                // 高频路径：读到一次就缓存，避免每帧读 localStorage。
+                tk: _uplinkTk || (_uplinkTk = (function () { try { return localStorage.getItem('__adb_uplink_tk__') || null; } catch (e) { return null; } })()) || undefined
             }, '*');
         } catch (e) { /* 上报失败不影响 Hook */ }
     }

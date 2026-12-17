@@ -4,6 +4,8 @@
 // base 归一化、SaaS 指纹、敏感信息模式。工具注册（index.ts）按需 import。
 
 import { sendToBrowserRetry, sendToBrowser, type TabScope } from "./transport.js";
+import * as fs from "node:fs";
+import * as path from "node:path";
 
 export let jsChunksCache: { chunks: any[]; at: number; origin: string; key: string } | null = null;
 
@@ -980,4 +982,72 @@ export function maskSensitiveData(data: string, type: string): string {
   }
 }
 
-
+// ============== V4.9.51：file_path 根目录白名单（ADB_FILE_ROOT） ==============
+// 威胁模型：截图/导出/导入的 file_path 由 AI 传入，而页面内容/提示注入可诱导 AI 写任意路径
+//（如 Windows 启动目录、~/.ssh、项目外配置）。设置 ADB_FILE_ROOT 后，只允许读写该根目录内的文件：
+//   · 相对路径仍按**项目根**解析（与 V4.9.50 一致），再检查是否落在 ADB_FILE_ROOT 内
+//   · 绝对路径同样必须落在 ADB_FILE_ROOT 内
+//   · 用最近存在祖先的 realpath 校验，防"根内符号链接 → 根外"逃逸
+// 未设置 ADB_FILE_ROOT → 保持原行为（兼容旧用法；默认不是白名单模式）。
+export function resolveSafeUserPath(inputPath: string, projectRoot: string, fileRootEnv?: string): string {
+  const p = String(inputPath == null ? "" : inputPath).trim();
+  if (!p) throw new Error("file_path 为空");
+  const target = path.isAbsolute(p) ? path.resolve(p) : path.resolve(projectRoot, p);
+  const rootRaw = String(fileRootEnv == null ? "" : fileRootEnv).trim();
+  if (!rootRaw) return target;
+  const root = path.isAbsolute(rootRaw) ? path.resolve(rootRaw) : path.resolve(projectRoot, rootRaw);
+  let realRoot: string;
+  try { realRoot = fs.realpathSync(root); } catch (e) {
+    throw new Error(`ADB_FILE_ROOT 不存在或不可访问: ${root}（请先创建目录或修正 ADB_FILE_ROOT）`);
+  }
+  const isInside = (base: string, t: string): boolean => {
+    if (process.platform === "win32") {
+      // Windows 路径大小写不敏感：先 normalise 再比较（path.relative 同盘符内已处理，但盘符大小写可能不同）
+      base = base.replace(/\\/g, "/").toLowerCase();
+      t = t.replace(/\\/g, "/").toLowerCase();
+    }
+    const rel = path.relative(base, t);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  };
+  // V4.9.51 修复（自评）：**以 realpath 为主校验**——根目录是目录联接/符号链接时，经别名路径或真实路径访问
+  // 同一真实目录都应放行（本项目自身就有 AntiDebug_Breaker_mcp-main → fush-vue-mcp 的 junction，词法优先会误拒）；
+  // 防逃逸的实质是"解析后的真实路径必须落在真实根内"。词法边界检查仅在 realpath 不可得时兜底。
+  let probe = target;
+  const tail: string[] = [];
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    tail.unshift(path.basename(probe));
+    probe = parent;
+  }
+  // 悬空符号链接：existsSync=false 但 lstat 可见 → realpath 失败，写到它会被跟随到根外——保守拒绝
+  {
+    let cur = probe;
+    for (const part of tail) {
+      cur = path.join(cur, part);
+      try {
+        const lst = fs.lstatSync(cur);
+        if (lst.isSymbolicLink()) {
+          throw new Error(`file_path 被 ADB_FILE_ROOT 拒绝：路径含悬空符号链接 ${cur}（写入时可能被跟随到允许根目录外）`);
+        }
+      } catch (e: any) {
+        if (e && /ADB_FILE_ROOT 拒绝/.test(String(e.message || ""))) throw e;
+        /* 不存在：继续向下检查 */
+      }
+    }
+  }
+  let realTarget: string | null = null;
+  try {
+    if (fs.existsSync(probe)) realTarget = path.join(fs.realpathSync(probe), ...tail);
+  } catch (e) { realTarget = null; }
+  if (realTarget !== null) {
+    if (!isInside(realRoot, realTarget)) {
+      throw new Error(`file_path 被 ADB_FILE_ROOT 拒绝：解析后目标 ${realTarget} 不在允许根目录 ${realRoot} 内（防目录联接/符号链接逃逸；相对路径按项目根解析）`);
+    }
+  } else if (!isInside(path.resolve(root), target)) {
+    // 罕见：realpath 取不到（权限/IO 错误）→ 退回词法边界，宁可误拒
+    throw new Error(`file_path 被 ADB_FILE_ROOT 拒绝：目标 ${target} 不在允许根目录 ${root} 内（相对路径按项目根解析；ADB_FILE_ROOT 生效时只允许访问该目录内文件）`);
+  }
+  return target;
+}
+

@@ -490,6 +490,11 @@ async function getJSChunks({ maxChunks = 300, tabId, hostname } = {}) {
     try {
         const t = explicitTab || await resolveTab({ tabId, hostname });
         if (t && t.url && /^https?:/i.test(t.url)) pageHost = new URL(t.url).hostname;
+        // 审计 P1：resolveTab 对「内部页 / 无活动标签」是**返回**一个非 http 标签而非抛错，
+        // 于是 pageHost 保持空串、走不进下面的 catch → hostFilterDisabled 仍为 false，
+        // 结果是"不过滤也不打标"：缓冲里所有站的 .js 全混入，AI 会把别站 chunk 当目标站源码
+        // 去读接口与密钥。拿不到 host 就等价于"过滤不可用"，必须置位。
+        else hostFilterDisabled = true;
     } catch (e) {
         // V4.9.28：拿不到 host 就**不过滤** → 缓冲里跨标签/跨站的 .js 会全部混进结果。
         // 原注释把这叫"保守"，其实正相反：AI 会把这些 URL 当作目标站资源去读源码、找路由与密钥。
@@ -1392,7 +1397,23 @@ function normHeaders(v) {
 
 function toBurpFormat(requests) {
     return requests.map((req, index) => {
-        const url = new URL(req.url, 'http://localhost');
+        // 审计 P0：相对 URL 不能静默兜底到 http://localhost。孤儿 hook 记录（扩展重载/SW 清空后
+        // 仍在的 body）最常见的形态就是相对路径（页面里 fetch('/api/x') 拿到的就是相对串），
+        // 用 localhost 兜底会产出 `Host: localhost`、端口 80 的"语法合法"包——Burp 一重放就打本机。
+        // 宁可不出包，也不能出假包。
+        const rawUrl = String(req.url || '');
+        if (!/^https?:\/\//i.test(rawUrl)) {
+            return {
+                url: rawUrl,
+                error: 'unresolvedUrl',
+                note: '该记录是相对 URL（页面 hook 录入时未带 origin），无法还原真实 host/端口——'
+                    + '不出包，避免产出 Host: localhost 的假包。请刷新目标页后重新抓包；'
+                    + '只想看 body 可用 get_network_requests(include_body=true) 的元数据版。',
+                request: null,
+                response: null
+            };
+        }
+        const url = new URL(rawUrl);
         const host = url.hostname;
         const port = url.port || (url.protocol === 'https:' ? '443' : '80');
         const path = url.pathname + url.search;
@@ -1429,7 +1450,11 @@ function toBurpFormat(requests) {
         if (requestBodyText) {
             // V4.9.18（调研规则6）：二进制 body 旁路——含控制字符（TAB/LF/CR 除外）就不塞进文本 raw
             // （塞进去是乱码 + CL 失真；完整数据无文本形态可表达，只出注释头）
-            if (/[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(requestBodyText)) {
+            // 审计补强：判据不止控制字符——(a) 解码残留的 U+FFFD 替换符说明原文不是合法 UTF-8，
+            // (b) webRequest 侧已判定二进制时会返回 `[ADB 二进制体...]` 标记文本。三者任一即旁路。
+            if (/[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(requestBodyText)
+                || requestBodyText.indexOf('\uFFFD') >= 0
+                || /\[ADB 二进制体/.test(requestBodyText)) {
                 bodyBinary = true;
                 requestHeaders += `X-ADB-Body-Binary: true\r\n`;   // 不写 CL、不拼 body
             } else {

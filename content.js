@@ -7,6 +7,39 @@
     const UPLINK_KEY = '__ADB_PENDING_UPLINK__';
     const UPLINK_MAX = 50;
 
+    // ============== 上报来源打标（本轮 P1 安全增强）==============
+    // 背景：MAIN world 注入脚本没有 chrome.* API，只能通过 postMessage 与 content 通信，
+    // 而同源页面脚本同样能监听**和伪造**这条通道。此前只有"结构校验"，页面构造一个合法结构
+    // 就能污染 storage 里的路由/密钥/console 数据，误导 AI 的结论。
+    //
+    // 做法：每次页面加载生成一个随机 token，经 localStorage 交给注入脚本；脚本上报时带上它。
+    //   · 带正确 tk    → trusted: true
+    //   · 没带 tk（旧脚本，尚未迁移）→ trusted: false（**不拒绝**，但上游能看出这条未验证）
+    //   · 带了 tk 但不对 → 直接丢弃（页面不知道当前 token 值，伪造会被挡）
+    //
+    // ⚠️ 边界（勿在文档里夸大）：token 存在 localStorage，**同源页面也能读到**。
+    // 本机制防的是"随手伪造 / 污染证据"，不是"蓄意窃听"——窃听是 MAIN world 的架构限制
+    // （详见 temp/20261210_P1批次/README.md）。
+    const UPLINK_TOKEN_KEY = '__adb_uplink_tk__';
+    const UPLINK_TOKEN = (function () {
+        try {
+            if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+        } catch (e) { /* 忽略，走兜底 */ }
+        return 'tk_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    })();
+    try { localStorage.setItem(UPLINK_TOKEN_KEY, UPLINK_TOKEN); } catch (e) { /* 隐私模式 / 配额满 */ }
+
+    // 由 window message 监听器在入口设置；sendUplink 读取后固化进消息体
+    let _currentTrusted = false;
+
+    function classifyUplink(data) {
+        if (!data || typeof data !== 'object') return 'invalid';
+        if (typeof data.tk === 'string' && data.tk) {
+            return data.tk === UPLINK_TOKEN ? 'trusted' : 'forged';
+        }
+        return 'unverified';
+    }
+
     function queueUplink(message) {
         try {
             const arr = JSON.parse(localStorage.getItem(UPLINK_KEY) || '[]');
@@ -20,8 +53,14 @@
 
     function sendUplink(message) {
         try {
-            chrome.runtime.sendMessage(message).catch(() => {
-                queueUplink(message);
+            // 固化可信标记（监听器入口会设置 _currentTrusted）——异步补推时也不会串味。
+            // trusted:false 表示"来源未验证"（旧脚本没带 tk，或非 message 通道触发），
+            // 上游据此提示 AI 别把未验证数据当实锤。
+            const _msg = (message && typeof message === 'object')
+                ? Object.assign({}, message, { trusted: _currentTrusted === true })
+                : message;
+            chrome.runtime.sendMessage(_msg).catch(() => {
+                queueUplink(_msg);
             });
         } catch (e) {
             // 扩展重载后旧页面的 chrome.runtime 已失效，访问即同步抛 "Extension context invalidated"
@@ -30,15 +69,37 @@
         }
     }
 
+    // ⚠️ 安全（审计 P0，本次审计最严重一条）：localStorage 是**页面可写**的——同源任意脚本
+    // 一行 `localStorage.setItem('__ADB_PENDING_UPLINK__', ...)` 就能往这条队列里塞东西。
+    // 原实现把队列内容**原样** `chrome.runtime.sendMessage` 给 SW，而 SW 把 content script
+    // 的 payload 视为可信 → 任意网站可借此执行扩展特权操作：
+    //   · UPDATE_GLOBAL_HEADERS 往 DNR 写任意 Authorization（不传 targetDomains 即全站注入）
+    //   · clear_mode_scripts 关掉全部 hook
+    //   · 伪造 HOOK/NETWORK 证据数据（污染 AI 的判断依据）
+    // 现改为**白名单重建**：只补推数据上报类消息，其余一律丢弃。
+    // （白名单而非黑名单：黑名单需要跟着"未来新增的特权命令"维护，漏一个就是洞。）
+    const UPLINK_ALLOWED = new Set([
+        'VUE_ROUTER_DATA', 'STORE_DUMP_DATA', 'WS_FRAME_DATA', 'MCP_HOOK_DATA',
+        'HOOK_CONFIG_READY', 'MANUAL_RESCAN_VUE', 'REQUEST_VUE_ROUTER_DATA'
+    ]);
+
     function flushPendingUplink() {
         try {
             const raw = localStorage.getItem(UPLINK_KEY);
             if (!raw) return;
             localStorage.removeItem(UPLINK_KEY);
             const pending = JSON.parse(raw);
-            if (Array.isArray(pending) && pending.length > 0) {
-                pending.forEach((msg) => sendUplink(msg));
-                console.log(`[AntiDebug] 已补推上次会话积压的 ${pending.length} 条 Hook 数据`);
+            if (!Array.isArray(pending) || pending.length === 0) return;
+            const allowed = pending.filter((m) =>
+                m && typeof m === 'object' && typeof m.type === 'string' && UPLINK_ALLOWED.has(m.type));
+            const dropped = pending.length - allowed.length;
+            allowed.forEach((msg) => sendUplink(msg));
+            if (allowed.length > 0) {
+                console.log(`[AntiDebug] 已补推上次会话积压的 ${allowed.length} 条 Hook 数据`);
+            }
+            if (dropped > 0) {
+                console.warn(`[AntiDebug] 已丢弃 ${dropped} 条非数据类积压消息——`
+                    + 'localStorage 是页面可写的，只允许补推数据上报类消息（防站点借队列注入特权命令）');
             }
         } catch (e) {
             // 备份数据损坏则清掉，避免永久卡积压
@@ -203,6 +264,17 @@
     window.addEventListener('message', (event) => {
         // 只接受来自同一窗口的消息
         if (event.source !== window) return;
+
+        // 本轮 P1：来源打标 + 伪造拦截（详见上方 UPLINK_TOKEN 注释）。
+        // forged（带了 tk 但不匹配）→ 直接丢弃：页面不知道当前 token 值，这段能挡掉蓄意伪造。
+        // unverified（没带 tk，多为尚未迁移的旧脚本）→ 放行但标记，让上游/AI 知道这条不可当实锤。
+        const _verdict = classifyUplink(event.data);
+        if (_verdict === 'forged') {
+            console.warn('[AntiDebug] 已丢弃 tk 不匹配的上报消息（疑似页面伪造）:',
+                event.data && event.data.type, event.data && event.data.source);
+            return;
+        }
+        _currentTrusted = (_verdict === 'trusted');
 
         // 检查消息类型（get-vue-script：静态路由；get-vue-dynamic-script：动态路由+Pinia菜单；get-nuxt-script：Nuxt payload）
         if (event.data && event.data.type === 'VUE_ROUTER_DATA' &&

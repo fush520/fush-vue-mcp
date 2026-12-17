@@ -478,6 +478,34 @@ server.tool(
         availableFeatures: []
       };
 
+      // 页面就绪检查（本轮实战实测发现的假阴性）：
+      // 在 `new_tab` 之后**立刻**调用时，页面往往还在加载，EXTRACT_VUE_DATA 找不到挂载点，
+      // 原实现于是直接给出 `vue:false` + summary「非Vue/React/Nuxt/Angular站点」——
+      // 把"没测成"报成"不是 Vue 站"，AI 会据此放弃整个 Vue 面（实测某账号中心：
+      // 加载完成后是 Vue 2 / 11 条路由，加载中却报"非 Vue"）。
+      // 处理：loading 时先短暂等待重试；仍不 complete 就**明确标注结论不可信**，而不是断言"不是"。
+      let pageReadyState = '';
+      try {
+        const rs: any = await sendToBrowser("EXECUTE_SCRIPT", {
+          code: "document.readyState",
+          world: "MAIN",
+          tabId, hostname
+        });
+        const val = (rs && (rs.result !== undefined ? rs.result : rs.value)) || rs;
+        pageReadyState = typeof val === "string" ? val : String(val || "");
+      } catch (e) { /* 取不到就按未知处理 */ }
+
+      if (pageReadyState === "loading") {
+        await new Promise(r => setTimeout(r, 1500));
+        try {
+          const rs2: any = await sendToBrowser("EXECUTE_SCRIPT", {
+            code: "document.readyState", world: "MAIN", tabId, hostname
+          });
+          const v2 = (rs2 && (rs2.result !== undefined ? rs2.result : rs2.value)) || rs2;
+          if (typeof v2 === "string") pageReadyState = v2;
+        } catch (e) { /* 忽略 */ }
+      }
+
       // 检测Vue
       try {
         const vueData = await sendToBrowser("EXTRACT_VUE_DATA", { tabId, hostname });
@@ -675,7 +703,12 @@ server.tool(
             // V4.9.12：Angular 分支（版本号可能为 null——AngularJS 1.x 的 ng-app 兜底无版本属性）
             : results.frameworks.angular
               ? `Angular${results.angularVersion ? ` ${results.angularVersion}` : ''} 站点（无专属提取器，走通用能力）`
-              : "非Vue/React/Nuxt/Angular站点";
+              // 页面未就绪时**禁止**断言"不是框架站"——那会把"没测成"报成"没有"
+              : (pageReadyState && pageReadyState !== "complete"
+                ? `⚠️ 检测不可信：页面 readyState=${pageReadyState}（仍在加载），本次未检出框架**不代表该站不是 Vue**——请等加载完成后重试`
+                : "非Vue/React/Nuxt/Angular站点");
+
+      results.pageReadyState = pageReadyState || undefined;
       
       return {
         content: [{

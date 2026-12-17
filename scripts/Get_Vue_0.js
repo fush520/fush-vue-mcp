@@ -12,8 +12,11 @@
 
 // Vue实例和Router获取函数（DOM监控版 - 适用于油猴脚本）
 (function() {
-    // 更强的全局执行锁
-    const LOCK_KEY = '__VUE_GETTER_RUNNING__';
+    // 审计修复（M-10）：原与 Get_Vue_1 共用 '__VUE_GETTER_RUNNING__'，且本脚本在 scripts.json
+    // 中排在 Get_Vue_1 之前（动态注册按清单顺序注入）→ 必然先拿到锁，
+    // 于是 Get_Vue_1 每次都被挡掉 →「清除跳转」开关显示 ON 但一次都不执行，
+    // 失败只有一条不含桥关键词的 console.warn，MCP 侧零痕迹。两个脚本各用各的锁。
+    const LOCK_KEY = '__VUE_GETTER_0_RUNNING__';
     if (window[LOCK_KEY]) {
         console.warn('⚠️ Vue获取脚本已在运行中，跳过本次执行');
         return;

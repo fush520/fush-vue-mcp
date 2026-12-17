@@ -333,12 +333,34 @@ async function applyGlobalHeaders(headers) {
             }
         } catch (e) { /* 读取失败按全局处理——与改动前行为一致，不会静默收窄 */ }
 
-        await updateGlobalHeaders(headers, targetDomains);
-        updateHeadersBadge(headers ? headers.length : 0);
+        const writeRes = await updateGlobalHeaders(headers, targetDomains);
+        // 本轮审计 P1：徽章要用**真实写入的合法头数量**，不能用入参条数——
+        // doUpdateGlobalHeaders 会剔除非法项（RFC7230），用入参会让徽章虚高。
+        const applied = (writeRes && typeof writeRes.applied === 'number')
+            ? writeRes.applied
+            : (headers ? headers.length : 0);
+        const skipped = (writeRes && Array.isArray(writeRes.skipped)) ? writeRes.skipped : [];
+        updateHeadersBadge(applied);
         // 成功后清掉上一次的失败标记
         try { await chrome.storage.local.set({ global_headers_last_error: null }); } catch (e) { /* 忽略 */ }
+        // 本轮审计 P1：把**本次真实写入结果**落盘。7 个调用点都是 fire-and-forget
+        // （`applyGlobalHeaders(...).catch()`），工具返回的 success 只代表"组已切换"；
+        // 有了 global_headers_last_write，调用方能经 get_headers_config 查
+        // "实际生效几条 / 哪几条因非法被跳过"，而不是只看 UI 里那几条。
+        try {
+            await chrome.storage.local.set({
+                global_headers_last_write: {
+                    at: Date.now(),
+                    applied,
+                    skipped,
+                    scope: (Array.isArray(targetDomains) && targetDomains.length > 0) ? targetDomains : 'all-sites'
+                }
+            });
+        } catch (e) { /* 忽略 */ }
         return {
             success: true,
+            applied,
+            ...(skipped.length ? { skipped } : {}),
             // 回显生效作用域（调用方可据此如实汇报，而不是让用户以为还在全站生效）
             scope: (Array.isArray(targetDomains) && targetDomains.length > 0) ? targetDomains : 'all-sites'
         };
@@ -699,6 +721,11 @@ async function handleMCPMessage(message) {
             case 'FILL_INPUT':
                 result = await fillInput(data);
                 break;
+
+            // V4.9.50：下拉选择（原生 select 按 value/label）
+            case 'SELECT_OPTION':
+                result = await selectOption(data);
+                break;
                 
             case 'PRESS_KEY':
                 result = await pressKey(data);
@@ -774,6 +801,20 @@ async function handleMCPMessage(message) {
 
             case 'TAKE_A11Y_SNAPSHOT':
                 result = await takeA11ySnapshot(data);
+                break;
+
+            // V4.9.50：会话状态导出/导入（cookies + localStorage + sessionStorage）
+            case 'EXPORT_STORAGE_STATE':
+                result = await exportStorageState(data);
+                break;
+
+            case 'IMPORT_STORAGE_STATE':
+                result = await importStorageState(data);
+                break;
+
+            // V4.9.51：长任务 job（start/get/cancel；页面后台异步执行，不占 execute_script 25s 超时）
+            case 'SCRIPT_JOB':
+                result = await scriptJob(data);
                 break;
 
             case 'RELOAD_EXTENSION':
@@ -890,6 +931,19 @@ async function handleMCPMessage(message) {
             case 'GET_NETWORK_REQUESTS_BURP':
                 result = await getNetworkRequestsBurp(data);
                 break;
+
+            // V4.9.51：HAR 1.2 导出 / 下载捕获（chrome.downloads）/ 扩展自检
+            case 'EXPORT_HAR':
+                result = await exportHar(data);
+                break;
+
+            case 'GET_DOWNLOADS':
+                result = await getDownloads(data);
+                break;
+
+            case 'GET_DIAGNOSTICS':
+                result = await getDiagnostics(data);
+                break;
             
             // ===== 敏感数据检测功能 =====
             case 'GET_NETWORK_REQUESTS_WITH_BODY':
@@ -962,4 +1016,3 @@ async function handleMCPMessage(message) {
         commandInFlight--;   // bug-hunt S1：与入口 ++ 配对（所有返回路径含 throw 都被覆盖）
     }
 }
-
