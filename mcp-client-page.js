@@ -1,5 +1,24 @@
 // ============== 命令实现 ==============
 
+// V4.9.51e（CDP 层审计实测）：双执行令牌 window[__tok] 在**整页导航**后会随旧文档一起消失。
+// click_element 点一个"点击即跳转"的元素，新页面恰好也有同 selector 时：2s 快路径超时后，
+// 慢路径在新文档重放 → 再次点击（实测 /a→/b 的 #go：a=1 且 b=1）。这里记录按 tab 的轻量
+// "导航代际"（tabs.onUpdated 的 loading / url 变化 +1）；adbExecuteScript 在调用开始时记下代际，
+// 超时转慢路径前若代际变了、且注入函数带 __adbDupSkipped 双执行守卫（源码可判定），就不再重放，
+// 返回 {__adbNavSkipped:true}。只读/幂等函数（wait_for_selector 等）不带守卫 → 仍照旧在新文档继续。
+const __adbExecNavSeq = (() => {
+    try { const g = (typeof self !== 'undefined') ? self : globalThis; g.__adbExecNavSeq = g.__adbExecNavSeq || new Map(); return g.__adbExecNavSeq; }
+    catch (e) { try { return new Map(); } catch (e2) { return null; } }
+})();
+try {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+        if (!changeInfo) return;
+        if (changeInfo.status === 'loading' || changeInfo.url) {
+            try { __adbExecNavSeq.set(tabId, (__adbExecNavSeq.get(tabId) || 0) + 1); } catch (e) { /* 忽略 */ }
+        }
+    });
+} catch (e) { /* 单测切片/非扩展环境无 chrome.tabs */ }
+
 // 确保目标 tab 处于活动状态：Edge 睡眠标签页会冻结渲染进程（tabs API 无任何可检测标记，
 // status 仍是 complete——实测 executeScript 对冻结 tab 挂死 30s+，EXECUTE_SCRIPT/GET_JS_CHUNKS 全中招）。
 // 激活该 tab（切前台）即解冻进程，页面状态保留；保守等待 1.2s 给解冻留时间
@@ -952,6 +971,11 @@ async function adbExecuteScript(opts) {
     // S3（bug-hunt 2026-10-13）：提前持有快路径 promise——withHardTimeout 只 clearTimeout、**不取消**
     // 已在飞的注入；超时后若慢路径命中"双执行令牌"的输家标记，需回头等它落地（唯一能拿到真实结果的来源）。
     // 兜底 catch 防它在超时后迟到的 rejection 变成 unhandledrejection（收尾路径会另行 await 处理）
+    // V4.9.51e：记录调用起点的导航代际 / 注入函数是否带双执行守卫（源码含 __adbDupSkipped）
+    const __navTabId = opts && opts.target && opts.target.tabId;
+    const __navSeq0 = (typeof __adbExecNavSeq !== 'undefined' && __adbExecNavSeq && typeof __navTabId === 'number')
+        ? (__adbExecNavSeq.get(__navTabId) || 0) : -1;
+    const __navGuarded = typeof opts.func === 'function' && /__adbDupSkipped/.test(Function.prototype.toString.call(opts.func));
     const fastPromise = chrome.scripting.executeScript(opts);
     fastPromise.catch(() => { /* 防 unhandled；真实处理见下方收尾路径 */ });
     // V4.9.37（M-4 修复）：快路径超时**按世界分开**。
@@ -1004,6 +1028,22 @@ async function adbExecuteScript(opts) {
         // 双执行令牌只在顶层帧共享会失配（其余帧仍双执行）。fail-fast（当前无调用点使用这两参数）
         if (target.allFrames || target.frameIds) {
             throw new Error('adbExecuteScript: 慢路径不支持 allFrames/frameIds（双执行令牌只在顶层帧成立）');
+        }
+        // V4.9.51e：超时期间发生了导航/刷新 → 旧文档里的双执行令牌已丢失；带守卫的副作用函数若在新文档
+        // 重放会真的再做一次（实测 click_element → /a→/b 同 selector 双点）。此处不再重放，返回标记；
+        // 由调用方（click_element / fill_input / press_key）转成"可能已生效，勿重试"的提示。
+        // 不带守卫的只读/幂等函数不受影响（仍可在新文档重放，如 wait_for_selector）。
+        if (__navGuarded && __navSeq0 >= 0 && typeof __adbExecNavSeq !== 'undefined' && __adbExecNavSeq) {
+            const __curSeq = __adbExecNavSeq.get(__navTabId) || 0;
+            if (__curSeq !== __navSeq0) {
+                let __curUrl = '';
+                try { const __tcur = await chrome.tabs.get(__navTabId); __curUrl = (__tcur && __tcur.url) || ''; } catch (e) { /* 忽略 */ }
+                return [{ result: {
+                    error: '快路径超时期间页面已导航/刷新（文档已更换）——为避免双执行，未在新文档重放该操作；操作可能已生效，请先核对页面状态（勿直接重试）',
+                    __adbNavSkipped: true,
+                    ...(__curUrl ? { __adbNavUrl: __curUrl } : {})
+                }, frameId: 0 }];
+            }
         }
         // callExpr 本身即完整调用表达式（求值即返回值）——审计 P0：不得再包一层 ()
         const callExpr = `(${func.toString()})(${args.map(a => JSON.stringify(a === undefined ? null : a)).join(',')})`;

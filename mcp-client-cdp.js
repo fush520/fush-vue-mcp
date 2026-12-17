@@ -221,8 +221,11 @@ async function resolveInteractionTarget({ selector, x, y, wait = 3000, index = 0
                     while (w && w.frameElement) {
                         const fe = w.frameElement;
                         const fr = fe.getBoundingClientRect();
-                        x += fr.left + fe.clientLeft;
-                        y += fr.top + fe.clientTop;
+                        // V4.9.51d：与 getSemanticDom / realHoverByRef 对齐——iframe 内容原点 = 边框盒 + clientLeft/Top + padding
+                        let pL = 0, pT = 0;
+                        try { const fcs = getComputedStyle(fe); pL = parseFloat(fcs.paddingLeft) || 0; pT = parseFloat(fcs.paddingTop) || 0; } catch (e) { /* 忽略 */ }
+                        x += fr.left + fe.clientLeft + pL;
+                        y += fr.top + fe.clientTop + pT;
                         w = fe.ownerDocument.defaultView;
                     }
                 } catch (e) { /* 取不到偏移按 0 处理 */ }
@@ -307,6 +310,10 @@ async function resolveInteractionTarget({ selector, x, y, wait = 3000, index = 0
                     width: Math.round(rect.width),
                     height: Math.round(rect.height)
                 },
+                // V4.9.51e：解析时的顶层滚动量——real_drag 用它把 from.x/from.y（可能是中心被遮挡时的候选点）
+                // 按“解析后发生的滚动差”平移，而不是强行改回中心（否则中心遮罩时 mousedown 落到遮罩上）
+                scrollX: Math.round(topWin.scrollX),
+                scrollY: Math.round(topWin.scrollY),
                 tag: element.tagName,
                 id: element.id || '',
                 type: element.type || '',
@@ -737,7 +744,24 @@ function summarizeAfter(sinceTs, tabId, max = 8, errOut) {
     }
 }
 
-async function withActionProbe(tabId, actionFn, { settleMs = 250, dialogPolicy = '', dialogPromptText, observe = false, observeWindowMs = 900 } = {}) {
+// V4.9.51d（CDP 层审计实测）：同一标签的"带探针动作"必须串行——两个并发 real_click 会交错派发
+// mousedown/mouseup（A move → B move → A down → B down → A up → B up）导致**两边都返回 success:true
+// 但点击全部落空**（实测 b1=0、b2=0；单选时正常），且 actionProbes 单槽会被后一个覆盖、verify 串台。
+// 按 tabId 排队（只串行 withActionProbe 入口；real_key/real_type/fill_input 在观察窗内的聚焦点击走
+// _noProbe 内部通道，不经过队列，不会自锁）。跨标签互不影响。
+const actionQueues = new Map(); // tabId -> Promise（队尾，始终 resolve）
+function enqueueTabAction(tabId, fn) {
+    const prev = actionQueues.get(tabId) || Promise.resolve();
+    const run = prev.then(fn, fn);                 // 前一个失败也继续排队
+    const tail = run.then(() => { }, () => { });
+    actionQueues.set(tabId, tail);
+    tail.then(() => { if (actionQueues.get(tabId) === tail) actionQueues.delete(tabId); });
+    return run;
+}
+function withActionProbe(tabId, actionFn, opts = {}) {
+    return enqueueTabAction(tabId, () => withActionProbeInner(tabId, actionFn, opts));
+}
+async function withActionProbeInner(tabId, actionFn, { settleMs = 250, dialogPolicy = '', dialogPromptText, observe = false, observeWindowMs = 900 } = {}) {
     const actionStart = Date.now();   // V4.9.18（B1）：动作起点——收集"本次动作产生的新请求"用
     const obsEnabled = observe === true || observe === 'compact' || observe === 'full';
     // V4.9.51（自评 #8）：observe 观察窗可调（默认 900ms 保持原行为；显式设更长可捕捉 >900ms 的延迟导航/异步渲染）
@@ -1231,6 +1255,15 @@ function applyClickWarnings(out, target, index = 0) {
 async function realClickByRef({ ref, dblClick = false, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe = false, strict = false }) {
     const tab = await requireTab({ tabId, hostname });
     const action = () => withDebugger(tab.id, async () => {
+        // V4.9.51d（CDP 层审计实测）：与 selector 路径一致——先释放 mouse_control 残留的按下态，
+        // 否则 down → real_click(ref) 后仍处于 held（后续 move 带 buttons=1、pressedState=held）；
+        // 原 selector 路径已做（见 realClick），ref 分支漏了。
+        if (mousePressedTabs.has(tab.id)) {
+            const lp = mouseLastPos.get(tab.id);
+            try { await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lp ? lp.x : 0, y: lp ? lp.y : 0, button: (lp && lp.button) || 'left', buttons: 0, clickCount: 1 }); } catch (e) { /* 忽略 */ }
+            mousePressedTabs.delete(tab.id);
+            mouseLastPos.delete(tab.id);
+        }
         const { objectId } = await resolveAxRef(tab.id, ref);
         // 在元素上执行"滚动 + 九点取点"（callFunctionOn 的 this = 元素本身）
         const fnSrc = `async function () {
@@ -1297,7 +1330,13 @@ async function realClickByRef({ ref, dblClick = false, onDialog, dialogPromptTex
             await new Promise(r => setTimeout(r, 200));
             let offX = 0, offY = 0;
             for (const fe of frameEls) {
-                try { const fr = fe.getBoundingClientRect(); offX += fr.left + fe.clientLeft; offY += fr.top + fe.clientTop; } catch (e) { /* 忽略 */ }
+                try {
+                    const fr = fe.getBoundingClientRect();
+                    let pL = 0, pT = 0;
+                    try { const fcs = getComputedStyle(fe); pL = parseFloat(fcs.paddingLeft) || 0; pT = parseFloat(fcs.paddingTop) || 0; } catch (e) { /* 忽略 */ }
+                    offX += fr.left + fe.clientLeft + pL;
+                    offY += fr.top + fe.clientTop + pT;
+                } catch (e) { /* 忽略 */ }
             }
             const rect = element.getBoundingClientRect();
             const inset = 2;
@@ -1459,7 +1498,7 @@ async function realClickByRef({ ref, dblClick = false, onDialog, dialogPromptTex
 async function realClick({ selector, x, y, ref, dblClick = false, wait = 3000, index = 0, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe = false, strict = false }) {
     // ref 路径（2026-10-13）：a11y 快照引用——无选择器歧义，优先于 selector/坐标
     if (ref) {
-        return realClickByRef({ ref, dblClick, onDialog, observe, tabId, hostname, _noProbe, strict });
+        return realClickByRef({ ref, dblClick, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe, strict });
     }
     const target = await resolveInteractionTarget({ selector, x, y, wait, index, tabId, hostname });
     // V4.9.51：strict fail-closed——命中点/视口/禁用自检不通过则不派发任何鼠标事件
@@ -1545,7 +1584,7 @@ async function realClick({ selector, x, y, ref, dblClick = false, wait = 3000, i
         // attach 阶段失败 → 一个输入事件都未发出，安全回退 DOM 合成点击。
         // 钉住 target.tab.id（不传 hostname，避免点击已切前后落到别的标签）、透传 onDialog。
         try {
-            const fb = await clickElement({ selector, x, y, dblClick, index, onDialog, tabId: target.tab.id });
+            const fb = await clickElement({ selector, x, y, dblClick, index, onDialog, dialogPromptText, observe, observeTimeout, tabId: target.tab.id });
             if (!fb || fb.error) throw new Error(String((fb && fb.error) || 'DOM 点击返回错误'));
             return {
                 ...fb,
@@ -1565,10 +1604,20 @@ async function realHoverByRef({ ref, tabId, hostname }) {
     const tab = await requireTab({ tabId, hostname });
     return withDebugger(tab.id, async () => {
         const { objectId } = await resolveAxRef(tab.id, ref);
-        const fnSrc = `function () {
+        const fnSrc = `async function () {
             const element = this;
             if (!element || element.nodeType !== 1) return JSON.stringify({ error: 'ref 指向的不是元素节点' });
-            try { element.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) { /* 忽略 */ }
+            // V4.9.51d（CDP 层审计实测）：原先 scrollIntoView 用默认 auto——页面 CSS scroll-behavior:smooth 时
+            // 滚动是异步动画，紧接着读 getBoundingClientRect 拿到的是滚动前坐标（实测 y=2539 → 悬停在视口外，
+            // 页面完全没收到 hover）。与 resolveInteractionTarget/realClickByRef 对齐：外层 iframe 先滚、
+            // behavior:'instant'、等 200ms 再取 rect。
+            let inFrame = false;
+            try { inFrame = window !== window.top; } catch (e) { inFrame = true; }
+            const frameEls = [];
+            try { let fw = window; while (fw && fw.frameElement) { frameEls.push(fw.frameElement); fw = fw.frameElement.ownerDocument.defaultView; } } catch (e) { /* 跨域帧读不到 frameElement */ }
+            for (const fe of frameEls.slice().reverse()) { try { fe.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) { /* 忽略 */ } }
+            try { element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) { /* 忽略 */ }
+            await new Promise(r => setTimeout(r, 200));
             const rect = element.getBoundingClientRect();
             let cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
             let w = element.ownerDocument.defaultView, offX = 0, offY = 0, framePath = '', crossed = 0;
@@ -1585,7 +1634,9 @@ async function realHoverByRef({ ref, tabId, hostname }) {
                     w = fe.ownerDocument.defaultView; crossed++;
                 }
             } catch (e) { /* 跨域帧：保持已累计偏移 */ }
-            const inFrame = crossed > 0;
+            // V4.9.51d：修复跨域 iframe 内 ref 的误判——原先 inFrame 用 crossed>0，跨域时 frameElement=null
+            // 导致 crossed=0 → 当成主文档、按帧内坐标派发且无告警。现在 inFrame 以 window!==top 为准，
+            // crossed=0 时如实标 frameCrossOrigin 并在外层拒绝派发（坐标无法换算，宁可报错不点错）。
             const topX = cx + offX, topY = cy + offY;
             // V4.9.51c：shadow DOM 感知（同 realClickByRef）
             const composedContains = (parent, child) => {
@@ -1639,17 +1690,26 @@ async function realHoverByRef({ ref, tabId, hostname }) {
                 }
             } catch (e) { /* 忽略 */ }
             const text = (() => { try { return String((element.getAttribute && (element.getAttribute('aria-label') || element.getAttribute('title'))) || element.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80); } catch (e) { return ''; } })();
-            return JSON.stringify({ found: true, x: Math.round(topX), y: Math.round(topY), tag: element.tagName, id: element.id || '', text: text, inFrame: inFrame, framePath: framePath, clickWillMiss: clickWillMiss, occludedBy: occludedBy });
+            return JSON.stringify({ found: true, x: Math.round(topX), y: Math.round(topY), tag: element.tagName, id: element.id || '', text: text, inFrame: inFrame, framePath: framePath, ...(inFrame && crossed === 0 ? { frameCrossOrigin: true } : {}), clickWillMiss: clickWillMiss, occludedBy: occludedBy });
         }`;
         let probe = null;
         try {
-            probe = await cdpSend(tab.id, 'Runtime.callFunctionOn', { objectId, functionDeclaration: fnSrc, returnByValue: true });
+            probe = await cdpSend(tab.id, 'Runtime.callFunctionOn', { objectId, functionDeclaration: fnSrc, awaitPromise: true, returnByValue: true });
         } finally {
             try { await cdpSend(tab.id, 'Runtime.releaseObject', { objectId }); } catch (e) { /* 忽略 */ }
         }
         let info = null;
         try { info = JSON.parse((probe && probe.result && probe.result.value) || ''); } catch (e) { /* 下方统一报错 */ }
         if (!info || info.error) throw new Error('ref 取点失败: ' + ((info && info.error) || JSON.stringify((probe && probe.result) || {}).slice(0, 160)));
+        if (info.frameCrossOrigin) {
+            // V4.9.51d：跨域 iframe 的偏移无法读取——不再按帧内坐标乱派发，如实失败（宁可不做，不假装成功）
+            const out = {
+                success: false, ref, x: info.x, y: info.y, element: info, frameCrossOrigin: true,
+                error: '目标位于跨域 iframe 内——无法把帧内坐标换算到顶层视口，未派发悬停事件（避免悬停到错误元素）；请改用 take_screenshot 定位后按 x/y 坐标悬停，或 click_element（合成事件直达元素）'
+            };
+            Object.assign(out, tabTargetMeta(tab, { tabId, hostname }));
+            return out;
+        }
         await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: info.x, y: info.y });
         const out = {
             success: true, method: 'CDP 真实悬停（isTrusted=true，ref 定位）', ref, x: info.x, y: info.y,
@@ -1901,10 +1961,20 @@ async function realDrag({ selector, x, y, toSelector, toX, toY, dx, dy, steps = 
         let sx = from.x, sy = from.y;
         let scrollAdjusted = false;
         if (fromBox) {
-            // box 是元素**左上角**的文档坐标（resolveInteractionTarget 里 rect + scroll 算的）→
-            // 视口中心 = (left + w/2 - scrollX, top + h/2 - scrollY)。原版误用左上角，差半个元素尺寸。
-            const nx = Math.round(fromBox.x + (fromBox.width || 0) / 2 - scrollX);
-            const ny = Math.round(fromBox.y + (fromBox.height || 0) / 2 - scrollY);
+            // V4.9.51e：不能一律取中心——resolveInteractionTarget 在中心被遮挡/换行时会回退到候选点
+            // （altPointUsed，实测中心被遮罩盖住时 real_click 用候选点 (42,62)，而 real_drag 强改回中心 (150,90)
+            // → mousedown 落到遮罩 #cover 上）。现在以解析出的 from.x/from.y 为基准，只按解析后发生的
+            // 顶层滚动差平移（resolver 返回 scrollX/scrollY）。无 scroll 字段的旧桩/旧调用仍按 box 中心兜底。
+            const resScrollX = (from.element && Number.isFinite(from.element.scrollX)) ? from.element.scrollX : null;
+            const resScrollY = (from.element && Number.isFinite(from.element.scrollY)) ? from.element.scrollY : null;
+            let nx, ny;
+            if (resScrollX !== null && resScrollY !== null) {
+                nx = Math.round(from.x - (scrollX - resScrollX));
+                ny = Math.round(from.y - (scrollY - resScrollY));
+            } else {
+                nx = Math.round(fromBox.x + (fromBox.width || 0) / 2 - scrollX);
+                ny = Math.round(fromBox.y + (fromBox.height || 0) / 2 - scrollY);
+            }
             if (Math.abs(nx - sx) > 1 || Math.abs(ny - sy) > 1) { sx = nx; sy = ny; scrollAdjusted = true; }
         } else if (toSelector) {
             // 纯坐标起点 + to_selector：解析终点会滚动，而坐标起点无从反算 → 明确拒绝，
@@ -1951,15 +2021,17 @@ async function realDrag({ selector, x, y, toSelector, toX, toY, dx, dy, steps = 
             // "已派发但 Promise 拒绝"（会话抖动），原顺序会让兜底 release 不执行、鼠标停在按下态。
             // 对未按下的鼠标发 release 是空操作，提前置位无副作用。
             pressed = true;
-            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, button, clickCount: 0 });
-            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button, buttons: 1, clickCount: 1 });
+            // V4.9.51e：button 位掩码（left=1/right=2/middle=4）——原来恒发 buttons:1，Chrome 会把 button 位 OR 进去
+            // （实测右键 mousedown buttons=3、中键=5）。hover 用 button:'none' 避免未按下时误带按键位。
+            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, button: 'none', buttons: 0, clickCount: 0 });
+            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button, buttons: mouseButtonMask(button), clickCount: 1 });
             for (const p of path) {
                 // V4.9.49（后台拖拽被拖慢）：实测在后台标签上"先真点过可聚焦元素（button/input）"后，
                 // 单条 mouseMoved 的 CDP 回包能拖到 ~500ms → 800ms 轨迹跑成 6s+ 并撞 5s 硬期限被截断。
                 // CDP 命令按会话顺序处理，所以这里给 ack 设 25ms 上限：超时就继续下一步（不阻塞节奏）；
                 // cdpSend 若**明确 reject**（会话断开等），Promise.race 会立刻 reject → 走 catch 兜底释放。
                 await Promise.race([
-                    cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button, buttons: 1, clickCount: 0 }),
+                    cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 }),
                     new Promise(r => setTimeout(r, 25))
                 ]);
                 // 硬期限检查：被节流时单步 setTimeout 会被拉长到秒级，继续逐点发会撞服务端超时
@@ -1970,7 +2042,7 @@ async function realDrag({ selector, x, y, toSelector, toX, toY, dx, dy, steps = 
             }
             if (truncated) {
                 // 截断也要把轨迹补到终点（保证 mouseReleased 的落点正确）
-                await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button, buttons: 1, clickCount: 0 });
+                await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 });
             }
             if (holdBeforeReleaseMs > 0) await new Promise(r => setTimeout(r, holdBeforeReleaseMs));
             await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastPt.x, y: lastPt.y, button, buttons: 0, clickCount: 1 });
@@ -2058,6 +2130,11 @@ const mousePressedTabs = new Set();
 //  ③ 新的 down/drag 前若仍有残留按下态，先自动释放再开始（不再叠加两层按住态）
 const mouseLastPos = new Map();       // tabId -> { x, y, at, button }
 const MOUSE_PRESS_TTL_MS = 60000;
+// V4.9.51e：CDP Input.dispatchMouseEvent 的 buttons 是位掩码（left=1, right=2, middle=4）——
+// 不能恒发 1；Chrome 会把 button 的位再 OR 进来（实测右键 drag mousedown buttons=3 / 中键=5）。
+function mouseButtonMask(button) {
+    return button === 'right' ? 2 : (button === 'middle' ? 4 : 1);
+}
 function mouseRememberPos(tabId, x, y, button) {
     mouseLastPos.set(tabId, { x, y, at: Date.now(), button: button || 'left' });
 }
@@ -2138,15 +2215,18 @@ async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 8
 
         if (action === 'move') {
             const held = mousePressedTabs.has(tab.id);
-            if (held) mouseRememberPos(tab.id, px, py, button);
-            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, button, buttons: held ? 1 : 0, clickCount: 0 });
-            return finish({ success: true, action, x: px, y: py, buttons: held ? 1 : 0, pressedState: held ? 'held' : 'released', ...relField });
+            // 按住态以 down 时记录的 button 为准（move 不一定重复传 button，默认 left 会把右键的 buttons 位搞错）
+            const heldButton = (held && (mouseLastPos.get(tab.id) || {}).button) || button;
+            const heldMask = held ? mouseButtonMask(heldButton) : 0;
+            if (held) mouseRememberPos(tab.id, px, py, heldButton);
+            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, button: 'none', buttons: heldMask, clickCount: 0 });
+            return finish({ success: true, action, x: px, y: py, buttons: heldMask, pressedState: held ? 'held' : 'released', ...relField });
         }
         if (action === 'down') {
             mousePressedTabs.add(tab.id);
             mouseRememberPos(tab.id, px, py, button);
-            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: 1, clickCount });
-            return finish({ success: true, action, x: px, y: py, pressedState: 'held', button, ...relField, note: '已按下——后续 move 带 buttons=1。中断/忘记 up 时：直接 mouse_control({action:"up"})（可省略 x/y，按最后位置释放）；超过 60s 未续也会在下次鼠标操作前自动释放' });
+            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: mouseButtonMask(button), clickCount });
+            return finish({ success: true, action, x: px, y: py, pressedState: 'held', button, ...relField, note: '已按下——后续 move 会带对应按键位掩码（左 1 / 右 2 / 中 4）。中断/忘记 up 时：直接 mouse_control({action:"up"})（可省略 x/y，按最后位置释放）；超过 60s 未续也会在下次鼠标操作前自动释放' });
         }
         if (action === 'up') {
             const wasPressed = mousePressedTabs.has(tab.id) || !!autoReleased;
@@ -2175,19 +2255,19 @@ async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 8
                 pressed = true;
                 mousePressedTabs.add(tab.id);
                 mouseRememberPos(tab.id, px, py, button);
-                await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: 1, clickCount: 1 });
+                await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: mouseButtonMask(button), clickCount: 1 });
                 for (const p of path) {
                     // V4.9.49：与 real_drag 同策略——后台标签上单条 mouseMoved 回包可能被拖到 ~500ms，
                     // 给 ack 25ms 上限（CDP 命令仍按序处理；明确 reject 时 Promise.race 立刻 reject 走兜底释放）
                     await Promise.race([
-                        cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button, buttons: 1, clickCount: 0 }),
+                        cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 }),
                         new Promise(r => setTimeout(r, 25))
                     ]);
                     if (Date.now() > hardDeadline) { truncated = true; break; }
                     if (stepDelay > 0) await new Promise(r => setTimeout(r, Math.max(1, Math.round(stepDelay * (0.7 + Math.random() * 0.6)))));
                 }
                 if (truncated) {
-                    await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button, buttons: 1, clickCount: 0 });
+                    await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 });
                 }
                 await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastPt.x, y: lastPt.y, button, buttons: 0, clickCount: 1 });
                 pressed = false;
@@ -2222,13 +2302,17 @@ try {
         mousePressedTabs.delete(tid); mouseLastPos.delete(tid);
         geolocationShims.delete(tid);
         // V4.9.51c：标签关闭时恢复本工具改过的 geolocation 权限（避免残留 allow）
+        // V4.9.51e：geolocationGrants 现为 Map<origin,{primaryPattern,prior}>，逐个回滚
         try {
-            const g = geolocationGrants.get(tid);
-            if (g) {
+            const gm = geolocationGrants.get(tid);
+            if (gm && gm.size) {
                 geolocationGrants.delete(tid);
-                chrome.contentSettings.geolocation.set({ primaryPattern: g.primaryPattern, setting: g.prior || 'ask', scope: 'regular' }).catch(() => { /* 忽略 */ });
+                for (const g of gm.values()) {
+                    chrome.contentSettings.geolocation.set({ primaryPattern: g.primaryPattern, setting: g.prior || 'ask', scope: 'regular' }).catch(() => { /* 忽略 */ });
+                }
             }
         } catch (e) { /* 忽略 */ }
+        try { emulateOwnedTabs.delete(tid); } catch (e) { /* 忽略：单测切片可能未声明 */ }
     });
 } catch (e) { /* 忽略：扩展环境外（单测切片）不注册 */ }
 
@@ -2344,6 +2428,24 @@ async function realKey({ key, modifiers, selector, ref, wait = 3000, index = 0, 
     return out;
 }
 
+// V4.9.51d（CDP 层审计实测）：real_type 逐字符发送时原先 windowsVirtualKeyCode=ch.charCodeAt(0)
+// （小写 n→110=NumpadDecimal、e→101、w→119），code 恒为空，大写/符号也不带 Shift 位——
+// 页面 keydown 监听（快捷键、反自动化校验）看到的是"假字段"（实测 keyCode 110/101/119、code=""）。
+// 按 US 布局补齐 windowsVirtualKeyCode / code / modifiers(Shift=8) / unmodifiedText，与真实键盘一致。
+const TYPE_SHIFT_SYMBOLS = { '!': ['1', 49, 'Digit1'], '@': ['2', 50, 'Digit2'], '#': ['3', 51, 'Digit3'], '$': ['4', 52, 'Digit4'], '%': ['5', 53, 'Digit5'], '^': ['6', 54, 'Digit6'], '&': ['7', 55, 'Digit7'], '*': ['8', 56, 'Digit8'], '(': ['9', 57, 'Digit9'], ')': ['0', 48, 'Digit0'], '_': ['-', 189, 'Minus'], '+': ['=', 187, 'Equal'], '{': ['[', 219, 'BracketLeft'], '}': [']', 221, 'BracketRight'], '|': ['\\', 220, 'Backslash'], ':': [';', 186, 'Semicolon'], '"': ["'", 222, 'Quote'], '<': [',', 188, 'Comma'], '>': ['.', 190, 'Period'], '?': ['/', 191, 'Slash'], '~': ['`', 192, 'Backquote'] };
+const TYPE_PLAIN_PUNCT = { '-': [189, 'Minus'], '=': [187, 'Equal'], '[': [219, 'BracketLeft'], ']': [221, 'BracketRight'], '\\': [220, 'Backslash'], ';': [186, 'Semicolon'], "'": [222, 'Quote'], '`': [192, 'Backquote'], ',': [188, 'Comma'], '.': [190, 'Period'], '/': [191, 'Slash'] };
+function typingKeyInfo(ch) {
+    if (ch === ' ') return { key: ' ', code: 'Space', vk: 32, shift: false, unmod: ' ' };
+    if (/[a-z]/.test(ch)) { const up = ch.toUpperCase(); return { key: ch, code: 'Key' + up, vk: up.charCodeAt(0), shift: false, unmod: ch }; }
+    if (/[A-Z]/.test(ch)) return { key: ch, code: 'Key' + ch, vk: ch.charCodeAt(0), shift: true, unmod: ch.toLowerCase() };
+    if (/[0-9]/.test(ch)) return { key: ch, code: 'Digit' + ch, vk: ch.charCodeAt(0), shift: false, unmod: ch };
+    const sh = TYPE_SHIFT_SYMBOLS[ch];
+    if (sh) return { key: ch, code: sh[2], vk: sh[1], shift: true, unmod: sh[0] };
+    const pl = TYPE_PLAIN_PUNCT[ch];
+    if (pl) return { key: ch, code: pl[1], vk: pl[0], shift: false, unmod: ch };
+    return { key: ch, code: '', vk: ch.charCodeAt(0), shift: false, unmod: ch };
+}
+
 // 真实键入：逐字符 CDP 输入（isTrusted=true，触发页面 keydown/input 全链路）
 // ASCII 可打印字符 → keyDown(text)+keyUp 逐字符（可带 delay 模拟人工节奏）；
 // 非 ASCII（中文等）→ CDP Input.insertText 整段插入（同样 isTrusted=true）
@@ -2368,7 +2470,9 @@ async function realType({ selector, text, delay = 60, submit = false, clear = tr
         // 天然支持 text=/index 定位的元素——旧版 executeScript querySelector 对 text= 会抛 SyntaxError）
         if ((selector || ref) && clear) {
             const keyA = { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 2 }; // modifiers:2 = Ctrl
-            await cdpSend(tab.id, 'Input.dispatchKeyEvent', { type: 'keyDown', ...keyA, text: 'a', unmodifiedText: 'a' });
+            // V4.9.51d：与 realKey 的 Ctrl+A 一致——带 text 的 keyDown 在空输入框会插入 'a'（实测 realKey 踩过），
+            // 统一用 rawKeyDown 不带 text（组合键只触发浏览器默认行为，不产生字符）
+            await cdpSend(tab.id, 'Input.dispatchKeyEvent', { type: 'rawKeyDown', ...keyA });
             await cdpSend(tab.id, 'Input.dispatchKeyEvent', { type: 'keyUp', ...keyA });
             const backspace = CDP_KEY_MAP['backspace'];
             const bsBase = { key: backspace.key, code: backspace.code, windowsVirtualKeyCode: backspace.vk, nativeVirtualKeyCode: backspace.vk };
@@ -2382,8 +2486,9 @@ async function realType({ selector, text, delay = 60, submit = false, clear = tr
             await cdpSend(tab.id, 'Input.insertText', { text });
         } else {
             for (const ch of text) {
-                const base = { key: ch, code: '', windowsVirtualKeyCode: ch.charCodeAt(0), nativeVirtualKeyCode: ch.charCodeAt(0) };
-                await cdpSend(tab.id, 'Input.dispatchKeyEvent', { type: 'keyDown', ...base, text: ch, unmodifiedText: ch });
+                const ki = typingKeyInfo(ch);
+                const base = { key: ki.key, code: ki.code, windowsVirtualKeyCode: ki.vk, nativeVirtualKeyCode: ki.vk, ...(ki.shift ? { modifiers: 8 } : {}) };
+                await cdpSend(tab.id, 'Input.dispatchKeyEvent', { type: 'keyDown', ...base, text: ch, unmodifiedText: ki.unmod });
                 await cdpSend(tab.id, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
                 if (delay > 0) await new Promise(r => setTimeout(r, delay));
             }
@@ -3348,10 +3453,15 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
                     }
                     return el;
                 };
+                // V4.9.51e：ref 也可能在同源 iframe 内——命中测试/观察者/strict/realm 必须用元素所在文档与窗口
+                // （原先全部用顶层 document/window：iframe 内 domMutations 恒 0、hitChild 失真、strict 可能误拦、事件跨 realm）
+                const ownDoc = element.ownerDocument || document;
+                const ownWin = ownDoc.defaultView || window;
                 let muts = 0, ob = null, lastMutAt = 0;
                 try {
-                    ob = new MutationObserver((recs) => { muts += (recs ? recs.length : 1); lastMutAt = Date.now(); });
-                    ob.observe(document.body || document.documentElement, { childList: true, subtree: true, attributes: true });
+                    const MO = ownWin.MutationObserver || MutationObserver;
+                    ob = new MO((recs) => { muts += (recs ? recs.length : 1); lastMutAt = Date.now(); });
+                    ob.observe(ownDoc.body || ownDoc.documentElement, { childList: true, subtree: true, attributes: true });
                 } catch (e) { /* 观察不可用则跳过探测 */ }
                 // V4.9.49（实测反馈：合成点击对 React 卡片无效）：
                 // ① 命中点元素可能不是"被点元素"而是它的**子元素**（卡片里的链接/图标）——
@@ -3364,31 +3474,33 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
                 const cy = Math.round(r.top + r.height / 2);
                 let target = element;
                 try {
-                    if (cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight) {
-                        const hit = deepElementFromPoint(document, cx, cy);
+                    if (cx >= 0 && cy >= 0 && cx < ownWin.innerWidth && cy < ownWin.innerHeight) {
+                        const hit = deepElementFromPoint(ownDoc, cx, cy);
                         if (hit && composedContains(element, hit)) target = hit;
                     }
                 } catch (e) { /* 取不到命中元素则退回原元素 */ }
                 if (${strict === true}) {
-                    const rcs = getComputedStyle(element);
+                    const rcs = ownWin.getComputedStyle(element);
                     const hidden = rcs.display === 'none' || rcs.visibility === 'hidden' || Number(rcs.opacity) === 0 || r.width < 1 || r.height < 1;
                     let oc = null;
-                    try { const h = deepElementFromPoint(document, cx, cy); if (!(h && composedContains(element, h))) oc = h ? { tag: h.tagName, id: h.id || '', text: String(h.textContent || '').trim().slice(0, 60) } : null; } catch (e) { /* 忽略 */ }
+                    try { const h = deepElementFromPoint(ownDoc, cx, cy); if (!(h && composedContains(element, h))) oc = h ? { tag: h.tagName, id: h.id || '', text: String(h.textContent || '').trim().slice(0, 60) } : null; } catch (e) { /* 忽略 */ }
                     if (hidden || oc) return JSON.stringify({ error: 'strict 模式已阻止合成点击：' + (hidden ? '元素不可见或尺寸为 0' : '元素中心被遮挡') + (oc ? '（命中处是 <' + oc.tag + (oc.id ? '#' + oc.id : '') + '>' + (oc.text ? ' text:"' + oc.text + '"' : '') + '）' : '') + '——未派发任何点击事件', strictBlocked: true, element: { tag: element.tagName, id: element.id || '', text: pickText(element) }, ...(oc ? { occludedBy: oc } : {}) });
                 }
-                const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0 };
+                const base = { bubbles: true, cancelable: true, composed: true, view: ownWin, clientX: cx, clientY: cy, button: 0 };
+                const ME = ownWin.MouseEvent || window.MouseEvent;
+                const PE = ownWin.PointerEvent || window.PointerEvent;
                 let hasPointer = false;
-                try { hasPointer = typeof window.PointerEvent === 'function'; } catch (e) { hasPointer = false; }
-                if (hasPointer) target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
-                target.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, base, { buttons: 1, detail: 1 })));
-                if (hasPointer) target.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
-                target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, base, { buttons: 0, detail: 1 })));
+                try { hasPointer = typeof PE === 'function'; } catch (e) { hasPointer = false; }
+                if (hasPointer) target.dispatchEvent(new PE('pointerdown', Object.assign({}, base, { buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
+                target.dispatchEvent(new ME('mousedown', Object.assign({}, base, { buttons: 1, detail: 1 })));
+                if (hasPointer) target.dispatchEvent(new PE('pointerup', Object.assign({}, base, { buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
+                target.dispatchEvent(new ME('mouseup', Object.assign({}, base, { buttons: 0, detail: 1 })));
                 if (${dblClick === true}) {
-                    target.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { detail: 1 })));
-                    target.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { detail: 2 })));
-                    target.dispatchEvent(new MouseEvent('dblclick', Object.assign({}, base, { detail: 2 })));
+                    target.dispatchEvent(new ME('click', Object.assign({}, base, { detail: 1 })));
+                    target.dispatchEvent(new ME('click', Object.assign({}, base, { detail: 2 })));
+                    target.dispatchEvent(new ME('dblclick', Object.assign({}, base, { detail: 2 })));
                 } else {
-                    target.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { detail: 1 })));
+                    target.dispatchEvent(new ME('click', Object.assign({}, base, { detail: 1 })));
                 }
                 if (ob) {
                     await new Promise(res => {
@@ -3630,18 +3742,22 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
                     if (hidden || oc) return { error: 'strict 模式已阻止合成点击：' + (hidden ? '元素不可见或尺寸为 0' : '元素中心被遮挡') + (oc ? '（命中处是 <' + oc.tag + (oc.id ? '#' + oc.id : '') + '>' + (oc.text ? ' text:"' + oc.text + '"' : '') + '）' : '') + '——未派发任何点击事件', strictBlocked: true, element: { tag: element.tagName, id: element.id || '', text: (element.getAttribute('aria-label') || element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80) }, ...(oc ? { occludedBy: oc } : {}) };
                 }
                 const base = { bubbles: true, cancelable: true, composed: true, view: ownWin, clientX: cx, clientY: cy, button: 0 };
+                // V4.9.51e（CDP 层审计实测）：事件构造器必须取**元素所在 window** 的——原先用顶层 window 的
+                // MouseEvent/PointerEvent，iframe 内处理器 e instanceof MouseEvent 为 false（跨 realm）。
+                const ME = ownWin.MouseEvent || window.MouseEvent;
+                const PE = ownWin.PointerEvent || window.PointerEvent;
                 let hasPointer = false;
-                try { hasPointer = typeof window.PointerEvent === 'function'; } catch (e) { hasPointer = false; }
-                if (hasPointer) target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, base, { buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
-                target.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, base, { buttons: 1, detail: 1 })));
-                if (hasPointer) target.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, base, { buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
-                target.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, base, { buttons: 0, detail: 1 })));
+                try { hasPointer = typeof PE === 'function'; } catch (e) { hasPointer = false; }
+                if (hasPointer) target.dispatchEvent(new PE('pointerdown', Object.assign({}, base, { buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
+                target.dispatchEvent(new ME('mousedown', Object.assign({}, base, { buttons: 1, detail: 1 })));
+                if (hasPointer) target.dispatchEvent(new PE('pointerup', Object.assign({}, base, { buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true })));
+                target.dispatchEvent(new ME('mouseup', Object.assign({}, base, { buttons: 0, detail: 1 })));
                 if (isDouble) {
-                    target.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { detail: 1 })));
-                    target.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { detail: 2 })));
-                    target.dispatchEvent(new MouseEvent('dblclick', Object.assign({}, base, { detail: 2 })));
+                    target.dispatchEvent(new ME('click', Object.assign({}, base, { detail: 1 })));
+                    target.dispatchEvent(new ME('click', Object.assign({}, base, { detail: 2 })));
+                    target.dispatchEvent(new ME('dblclick', Object.assign({}, base, { detail: 2 })));
                 } else {
-                    target.dispatchEvent(new MouseEvent('click', Object.assign({}, base, { detail: 1 })));
+                    target.dispatchEvent(new ME('click', Object.assign({}, base, { detail: 1 })));
                 }
 
                 if (ob) {
@@ -3685,7 +3801,17 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
         }), { dialogPolicy: onDialog, dialogPromptText, observe, observeWindowMs: observeTimeout }).then(({ result: results, verify }) => {
             const r = results && results[0] ? results[0].result : undefined;
             let out;
-            if (r && typeof r === 'object' && r.error && verify && verify.navigated) {
+            if (r && typeof r === 'object' && r.__adbNavSkipped) {
+                // V4.9.51e（CDP 层审计实测）：点击即导航 → 2s 快路径超时；若新文档同 selector 存在，
+                // 旧实现会在新文档重放注入 = 第二次点击（实测 /a→/b：a=1 且 b=1）。现在 adbExecuteScript
+                // 检测到导航代际变化即拒绝重放并返回 marker；这里按"可能已生效"如实告知（勿重试）。
+                out = {
+                    success: true,
+                    replayMissedAfterNav: true,
+                    skippedReplayAfterNavigation: true,
+                    warning: `点击注入超时且页面已发生导航/刷新（${r.__adbNavUrl || '文档已更换'}）——为避免双执行（新文档同 selector 会被再点一次），未在新文档重放注入。点击大概率已生效，勿直接重试；先核对页面状态（get_page_info / get_semantic_dom）`
+                };
+            } else if (r && typeof r === 'object' && r.error && verify && verify.navigated) {
                 // V4.9.50（审计实测）：点击后页面立即整页导航 → 快路径注入结果丢失、慢路径在**新文档**重放
                 // 找不到原元素，返回 {error:"未找到元素"}。点击其实已生效（actionVerify 显示 navigated）——
                 // 不能把"重放没找到元素"当失败报错（会误导 AI 重试 → 双导航）。
@@ -3896,6 +4022,16 @@ async function fillInput({ selector, value, clear = true, ref, observe, observeT
             world: 'MAIN'
         }).then(results => {
             const fiOut = results[0]?.result || { error: '执行失败' };
+            // V4.9.51e：快路径超时 + 页面已导航 → 未在新文档重放（避免双写），按"可能已生效"提示
+            if (fiOut && typeof fiOut === 'object' && fiOut.__adbNavSkipped) {
+                const navOut = {
+                    success: true, navSkipped: true,
+                    warning: `填写注入超时且页面已发生导航/刷新（${fiOut.__adbNavUrl || '文档已更换'}）——为避免双执行未在新文档重放；填写可能已生效，勿直接重试，先核对页面状态`
+                };
+                Object.assign(navOut, tabTargetMeta(tab, { tabId, hostname }));
+                resolve(navOut);
+                return;
+            }
             // V4.9.46：回包带实际作用对象 + 未指定目标时 warning
             Object.assign(fiOut, tabTargetMeta(tab, { tabId, hostname }));
             if (focusClick) {
@@ -4433,7 +4569,13 @@ async function pressKey({ key, modifiers = [], tabId, hostname }) {
             args: [dupTok, key || '', modifiers || ''],
             world: 'MAIN'
         }).then(results => {
-            resolve(results[0]?.result || { error: '执行失败' });
+            const pkOut = results[0]?.result || { error: '执行失败' };
+            // V4.9.51e：快路径超时 + 页面已导航 → 未在新文档重放（避免按键双发），按"可能已生效"提示
+            if (pkOut && typeof pkOut === 'object' && pkOut.__adbNavSkipped) {
+                resolve({ success: true, navSkipped: true, warning: `按键注入超时且页面已发生导航/刷新（${pkOut.__adbNavUrl || '文档已更换'}）——为避免双执行未在新文档重放；按键可能已生效，勿直接重试，先核对页面状态` });
+                return;
+            }
+            resolve(pkOut);
         }).catch(reject);
     });
 }
@@ -4850,10 +4992,14 @@ async function uploadFile({ selector, files, triggerSelector, triggerRef, wait =
 // `reset` 的语义是"清除模拟并释放"——但只能释放自己建的；如果标签上原有的是 debug_control 的
 // 断点会话，释放它会让断点全失效。用归属集合区分，而不是只看"进入时有没有会话"。
 const emulateOwnedTabs = new Set();
-// V4.9.51c：本工具通过 chrome.contentSettings 授权过 geolocation 的 tabId → {origin, primaryPattern, prior}
+// V4.9.51c：本工具通过 chrome.contentSettings 授权过 geolocation 的 tabId → Map<origin,{primaryPattern,prior}>
 // （reset 时只回滚自己改的 origin 权限，恢复原 setting，不重置全局权限）
+// V4.9.51e：按 origin 分别记 prior（原来单条记录：二次 emulate 会把 prior 覆盖成 'allow' → reset 变永久授权；
+// 换 origin 还会丢掉前一个 origin 的记录 → 永不回滚）
 const geolocationGrants = new Map();
-// V4.9.51c：页面级 geolocation shim（真实权限层不可用时的降级方案），tabId → {identifier}
+// V4.9.51c：页面级 geolocation shim（真实权限层不可用时的降级方案），tabId → {identifiers:[]}
+// V4.9.51e：改存 identifiers 数组——二次 emulate 时旧脚本如果没移除成功也不能丢，否则 reset 只移除最后一个
+// → 旧脚本仍注册，reload 后 shim 复活（实测：已有 debug 长驻会话时 reset 不 detach，脚本不会被顺带清掉）
 const geolocationShims = new Map();
 function buildGeoShimSource(geo) {
     const G = JSON.stringify({ lat: Number(geo.latitude), lng: Number(geo.longitude), acc: Number(geo.accuracy) || 100 });
@@ -4888,6 +5034,14 @@ const GEO_SHIM_RESTORE_SRC = `(() => {
 })()`;
 async function installGeolocationShim(tabId, geo) {
     await cdpSend(tabId, 'Page.enable').catch(() => { /* 忽略 */ });
+    // 先尝试移除之前安装的旧脚本（成功则列表清空；失败则保留在列表里，reset 时再试）
+    const prevShim = geolocationShims.get(tabId);
+    const prevIds = prevShim ? [...(prevShim.identifiers || []), ...(prevShim.identifier ? [prevShim.identifier] : [])] : [];
+    const stillThere = [];
+    for (const oldId of prevIds) {
+        try { await cdpSend(tabId, 'Page.removeScriptToEvaluateOnNewDocument', { identifier: oldId }); }
+        catch (e) { stillThere.push(oldId); }
+    }
     const src = buildGeoShimSource(geo);
     let identifier = '';
     try {
@@ -4895,12 +5049,15 @@ async function installGeolocationShim(tabId, geo) {
         identifier = (r && r.identifier) || '';
     } catch (e) { /* 忽略：当前页仍可注入 */ }
     try { await cdpSend(tabId, 'Runtime.evaluate', { expression: src, returnByValue: true }); } catch (e) { /* 忽略 */ }
-    geolocationShims.set(tabId, { identifier });
+    geolocationShims.set(tabId, { identifiers: [...stillThere, ...(identifier ? [identifier] : [])] });
 }
 async function restoreGeolocationShim(tabId) {
     const shim = geolocationShims.get(tabId);
     if (!shim) return false;
-    try { if (shim.identifier) await cdpSend(tabId, 'Page.removeScriptToEvaluateOnNewDocument', { identifier: shim.identifier }); } catch (e) { /* 忽略 */ }
+    const ids = [...(shim.identifiers || []), ...(shim.identifier ? [shim.identifier] : [])];
+    for (const id of ids) {
+        try { if (id) await cdpSend(tabId, 'Page.removeScriptToEvaluateOnNewDocument', { identifier: id }); } catch (e) { /* 忽略 */ }
+    }
     try { await cdpSend(tabId, 'Runtime.evaluate', { expression: GEO_SHIM_RESTORE_SRC, returnByValue: true }); } catch (e) { /* 忽略 */ }
     geolocationShims.delete(tabId);
     return true;
@@ -4931,12 +5088,15 @@ async function emulate({ width, height, deviceScaleFactor, mobile, userAgent, pl
                 try { await cdpSend(tab.id, method, params); cleared.push(name); } catch (e) { /* 单项失败不影响其它 */ }
             }
             // V4.9.51c：回滚 geolocation 权限（只恢复本工具改过的 origin，恢复原 setting）
-            const grantedGeo = geolocationGrants.get(tab.id);
-            if (grantedGeo) {
-                try {
-                    await chrome.contentSettings.geolocation.set({ primaryPattern: grantedGeo.primaryPattern, setting: grantedGeo.prior || 'ask', scope: 'regular' });
-                    cleared.push('geolocationPermission');
-                } catch (e) { /* 回滚失败不影响其它清理 */ }
+            const grantedGeoMap = geolocationGrants.get(tab.id);
+            if (grantedGeoMap && grantedGeoMap.size) {
+                // V4.9.51e：按 origin 逐个回滚各自记录的原始 prior（多 origin / 多次 emulate 都不会把 allow 当 prior）
+                for (const g of grantedGeoMap.values()) {
+                    try {
+                        await chrome.contentSettings.geolocation.set({ primaryPattern: g.primaryPattern, setting: g.prior || 'ask', scope: 'regular' });
+                        if (!cleared.includes('geolocationPermission')) cleared.push('geolocationPermission');
+                    } catch (e) { /* 回滚失败不影响其它清理 */ }
+                }
                 geolocationGrants.delete(tab.id);
             }
             // V4.9.51c：回滚页面级 geolocation shim（移除新文档脚本 + 恢复当前页原生方法）
@@ -5025,12 +5185,20 @@ async function emulate({ width, height, deviceScaleFactor, mobile, userAgent, pl
                             }
                         } else {
                             const primaryPattern = origin + '/*';
-                            let prior = 'ask';
-                            try { const cur = await cs.get({ primaryUrl: origin }); prior = (cur && cur.setting) || 'ask'; } catch (e) { prior = 'ask'; }
-                            if (!['allow', 'block', 'ask'].includes(prior)) prior = 'ask';
-                            await cs.set({ primaryPattern, setting: 'allow', scope: 'regular' });
-                            geolocationGrants.set(tab.id, { origin, primaryPattern, prior });
-                            applied.geolocationPermission = 'granted';
+                    let prior = 'ask';
+                    // V4.9.51e：同一 origin 已经记过 prior → 沿用最初值（不能再读当前 setting：那已是本工具设的 'allow'）；
+                    // 新 origin 才读取当前 setting 并单独记录（多 origin 各自回滚）
+                    let grantMap = geolocationGrants.get(tab.id);
+                    if (!grantMap) { grantMap = new Map(); geolocationGrants.set(tab.id, grantMap); }
+                    if (grantMap.has(origin)) {
+                        prior = grantMap.get(origin).prior;
+                    } else {
+                        try { const cur = await cs.get({ primaryUrl: origin }); prior = (cur && cur.setting) || 'ask'; } catch (e) { prior = 'ask'; }
+                        if (!['allow', 'block', 'ask'].includes(prior)) prior = 'ask';
+                    }
+                    await cs.set({ primaryPattern, setting: 'allow', scope: 'regular' });
+                    grantMap.set(origin, { primaryPattern, prior });
+                    applied.geolocationPermission = 'granted';
                         }
                     } else {
                         applied.geolocationPermission = 'skipped(non-http origin)';

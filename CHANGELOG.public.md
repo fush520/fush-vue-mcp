@@ -10,6 +10,10 @@
 
 > 本版合并了工作区 4.9.49–4.9.51c 的全部改动：工具数 **100 → 104**，重点补强交互层与操作面。
 
+### 🛠 2026-12-17 同版本重打包（下载包已更新）
+
+版本号仍为 **v4.9.51**（不另发新版），Release 资产已替换为修复后的构建、下载地址不变。修复 CDP 层全量审计确认的 13 项缺陷：导航后重放双点、长驻 debug 会话 geolocation shim 泄漏、右键/中键位掩码、iframe 合成点击 realm/domMutations、real_drag altPoint、ref 参数透传、smooth 滚动 hover、real_type 键码、同 tab 并行点击、iframe padding 等。
+
 ### 🧭 交互层大补全
 
 - **快照**：a11y 快照补全 clickable（cursor:pointer / onclick / shadow 卡片也能拿到 ref），新增 `diff` 增量与 `query` 检索

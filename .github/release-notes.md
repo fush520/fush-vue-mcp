@@ -40,6 +40,17 @@ Vue 前端逆向 + Web 安全测试工具（Chrome 扩展 + MCP 服务端，104 
 - 时区覆盖受浏览器协议限制（返回 `skipped`）；地理定位为页面级 `page-shim`（可被页面检测，不代表真实定位权限）
 - ARIA 多选目前仅在自建页验证；closed shadow、纯 JS 构造文件的上传、跨域 iframe 读取未支持；`press_key` 为兼容保留的合成按键（新代码请用 `real_key`）
 
+### 🛠 2026-12-17 同版本重打包（下载包已更新）
+
+> 版本号仍为 **v4.9.51**（不另发新版）；下方两个 zip 已原地替换为修复后的构建，下载地址不变。
+
+- **导航后不再二次点击**：`click_element` 点击即导航且新页面也有同 selector 时，旧包会在新文档重放点击（双副作用）；现检测到导航变化即停止重放，并提示先核对页面状态。
+- **geolocation 清理修复**：已有 debug 长驻会话时，多次 `emulate` 后 `reset` 不再残留页面级 shim；权限 prior 按 origin 正确回滚。
+- **右键 / 中键拖拽**：`buttons` 位掩码按 left=1 / right=2 / middle=4 发送（旧包右键会变成 3、中键会变成 5）。
+- **iframe 合成点击**：`click_element` 的 selector / ref 两条路径改用帧内事件构造器与文档（`instanceof MouseEvent`、`domMutations`、`strict` 恢复正常）。
+- **real_drag 起点**：中心被遮挡时尊重候选点（altPoint），不再强行点中心落到遮罩上。
+- 另含上一轮 7 项修复：`real_click(ref)` 的 `dialog_prompt_text` / `observe_timeout` 透传、`real_hover(ref)` smooth 滚动、`real_type` 键码、同 tab 并行点击、iframe padding 等。
+
 ### 下载
 
 文件 | 用途

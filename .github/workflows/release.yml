@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - main
+    paths:
+      - '.github/release-notes.md'
 
 permissions:
   contents: write
@@ -18,7 +22,14 @@ jobs:
       - name: Build release assets
         run: |
           set -euo pipefail
-          V="${GITHUB_REF_NAME#v}"
+          # tag 推送用 tag 版本号；main 分支上的 release-notes 变更（同版本重打包）用 manifest 版本
+          # （GitHub 对 tag 推送不评估 paths 过滤；分支推送必须命中 `.github/release-notes.md` 才触发）
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V=$(node -p "require('./manifest.json').version")
+          fi
+          echo "VERSION=${V}" >> "$GITHUB_ENV"
           command -v zip >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zip; }
           rm -rf dist-pkg && mkdir -p dist-pkg/ext
           for f in background.js content.js install-native-launcher.bat LICENSE.md manifest.json mcp-client*.js native-host.cmd native-launcher.cjs native-messaging-host.json.template README.md SKILL.md CHANGELOG.public.md scripts.json start-http.vbs; do
@@ -31,15 +42,31 @@ jobs:
           git archive --format=zip --prefix="fush-vue-mcp-v${V}/" -o "fush-source-v${V}.zip" HEAD
           ls -lh "fush-extension-v${V}.zip" "fush-source-v${V}.zip"
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          V="${GITHUB_REF_NAME#v}"
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "Fush Vue MCP v${V}" \
-            --notes-file .github/release-notes.md \
-            "fush-extension-v${V}.zip" \
-            "fush-source-v${V}.zip"
+          V="${VERSION}"
+          TAG="v${V}"
+          # 同版本重打包：Release 已存在时覆盖资产并刷新说明（不另发新版 / tag 仍为原版本号）
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" --clobber \
+              "fush-extension-v${V}.zip" "fush-source-v${V}.zip"
+            gh release edit "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Fush Vue MCP v${V}" \
+              --notes-file .github/release-notes.md
+            echo "已覆盖更新 ${TAG} 的下载包与说明（同版本重打包）"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Fush Vue MCP v${V}" \
+              --notes-file .github/release-notes.md \
+              "fush-extension-v${V}.zip" \
+              "fush-source-v${V}.zip"
+          else
+            # 分支上的 notes 变更（同版本重打包）若 Release 尚不存在 → 不提前建 Release，等 v${V} tag 再发
+            echo "release ${TAG} 不存在（分支推送不创建 Release）——跳过"
+          fi
