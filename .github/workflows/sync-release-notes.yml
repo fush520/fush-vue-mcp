@@ -1,0 +1,32 @@
+name: Sync Release Notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/release-notes.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Update existing release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          V=$(sed -n 's/^### Fush Vue MCP v\{0,1\}\([0-9][0-9.]*\).*/\1/p' .github/release-notes.md | head -1)
+          if [ -z "$V" ]; then echo "::error::version header not found in release-notes.md"; exit 1; fi
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "v$V" --repo "$GITHUB_REPOSITORY" --notes-file .github/release-notes.md
+            echo "updated release v$V notes"
+          else
+            echo "release v$V not found; skip (notes only apply to existing releases)"
+          fi

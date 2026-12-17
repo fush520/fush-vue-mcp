@@ -1,58 +1,64 @@
-# Fush Vue MCP v4.9.51
+### Fush Vue MCP v4.9.51
 
-> 发布日期：2026-12-17 ｜ 工具数：104 ｜ 适用：Chrome / Edge ≥ 116
+Vue 前端逆向 + Web 安全测试工具（Chrome 扩展 + MCP 服务端，104 个工具）。本版合并工作区 4.9.49–4.9.51c 的改动，重点补强交互层与操作面。
 
-> 本版合并了工作区 4.9.49–4.9.51c 的全部改动：工具数 **100 → 104**，重点补强交互层与操作面。
+### 🆕 交互层大补全（V4.9.50）
 
-### 🧭 交互层大补全
+- **a11y 快照增强**：clickable 补全（cursor:pointer / onclick / shadow 卡片也有 ref，含同源 iframe）、`diff` 增量、`query` 检索，长页面不必整份重读
+- **动作后观察 `observe`**：点 / 输入 / 按键后一次返回文本变化、新请求、页面异常与 console error、URL 与 DOM 抖动，支持 `compact` / `full`
+- **`observe_timeout`（300–5000ms）**：7 个 observe 工具可调，能捕捉 >900ms 的延迟导航 / 异步渲染
+- **同源 iframe（≤3 层）**：点击 / 输入 / 下拉 / 悬停 / 滚动 / 等待自动跨帧并换算坐标；返回 `inFrame` / `framePath`，跨域明确提示
+- **`select_option`**：原生 `<select>` + ARIA combobox/listbox（在 Element Plus 2.7.8 / Ant Design Vue 4.2.3 真实组件验证）；歧义 / 无匹配返回可选 `options`，不猜
+- **会话与文件**：`export_storage_state` / `import_storage_state`（cookies + localStorage + sessionStorage）；`take_screenshot(file_path=...)` 落盘；`wait_for_selector` 支持 `visible | hidden | detached`
+- **`real_key` 扩充**：支持单个字母 / 数字；`wait_for_selector` / `scroll_page` / `real_hover(ref)` 支持 iframe
 
-- **快照**：a11y 快照补全 clickable（cursor:pointer / onclick / shadow 卡片也能拿到 ref），新增 `diff` 增量与 `query` 检索
-- **动作后观察 `observe`**：一次动作直接带回文本变化、新请求、页面异常/console error、URL 与 DOM 抖动；支持 `observe_timeout`（最长 5s）捕捉延迟渲染；聚焦点击也计入观察窗
-- **同源 iframe**：点击 / 输入 / 下拉 / 悬停 / 滚动 / 等待支持 ≤3 层同源 iframe，坐标自动换算
-- **下拉**：`select_option` 新增，支持原生 `<select>` 与 **ARIA 下拉**（已在 Element Plus / Ant Design Vue 真实组件验证）；**多选**（`values[]`/`labels[]`）支持原生 multiple 与 ARIA 多选
-- **弹窗**：`on_dialog` 支持 `dialog_prompt_text`，prompt 默认值不再丢失；`handle_dialog` 可复用默认值
-- **键盘**：`real_key` 支持可信组合键（`modifiers` / `"ctrl+a"` / `"ctrl+shift+tab"` / `"meta+k"`），Ctrl+A 全选、Ctrl+Z、Ctrl+Enter 等浏览器默认行为生效
-- **shadow DOM**：open shadow 内元素可快照、可定位、可点击/输入/悬停（selector 与 `text=` 都可穿透）
-- **文件上传**：自定义上传按钮也能用——`trigger_selector`/`trigger_ref` 拦截文件选择器并注入文件
+### 🆕 工具面瘦身 + 新工具（V4.9.51）
 
-### 🧰 工具面与效率
+- **`--caps=core,network,...` / `--slim`**（可选，默认全量兼容）：按分组裁剪工具面、压缩描述；实测全量降 18%、core 降 61%、core+slim 降 71%
+- **`SKILL.md`**：给 AI 的渐进式使用指南（快照→ref→动作→observe 工作流、场景速查、证据口径、已知限制）
+- **4 个新工具（100 → 104）**：`export_har`（HAR 1.2，>200KB 不内联）、`get_downloads`（下载记录 / 等待）、`script_job`（长任务后台续取，最近 20 个、200KB 截断）、`doctor`（服务 / 扩展 / 权限 / 工具面一次诊断）
+- **安全护栏**：`real_click` / `click_element` 新增 `strict` fail-closed（隐藏 / 视口外 / 全遮挡拒绝点击）；`ADB_FILE_ROOT` 落盘白名单（realpath 校验，防止越界写文件）
 
-- 新增 **`--caps` / `--slim`**：按分组只暴露需要的工具、压缩 schema 描述（`core+slim` 体积约 -71%），配套 **`SKILL.md`** 渐进式使用指南
-- 新增 **`export_har`**（HAR 1.2，大响应自动提示落盘）、**`get_downloads`**（下载记录）、**`script_job`**（长任务后台执行/续取/取消）、**`doctor`**（一键诊断）
-- `take_screenshot(file_path=...)` 落盘、`export_storage_state` / `import_storage_state` 会话迁移、`wait_for_selector` 支持等待隐藏/移除
-- `real_click` / `click_element` 新增 **`strict`** fail-closed 模式（遮挡/隐藏时拒绝点击，避免点错）；新增 `ADB_FILE_ROOT` 文件落盘白名单
+### 🔧 操作面 P0/P1 修复（V4.9.51c）
 
-### 🛠️ 修复与稳健性
+- **shadow DOM**：open shadow 内元素可快照、定位、点击、输入、悬停；`selector` / `text=` 可穿透，修 `fill_input(ref)` 深 `activeElement` 与遮挡误报
+- **可信组合键**：`real_key` 支持 `modifiers[]` 与 `"ctrl+a"` / `"ctrl+shift+tab"` / `"meta+k"`；修 Ctrl+A 误插字符；Ctrl+A / Backspace / Shift+字母 / Ctrl+Enter 真机通过
+- **多选**：`select_option` 新增 `values[]` / `labels[]`（原生 multiple 替换选中集 + ARIA 多选逐项点击并回读）
+- **弹窗**：`dialog_prompt_text` 可保留 / 清空 / 自定义 prompt 默认值，`handle_dialog` 复用缓存 defaultPrompt
+- **文件上传**：`upload_file` 新增 `trigger_selector` / `trigger_ref`（可信点击 → 拦截文件选择器 → 注入文件并回读验证）；修 `files` 单字符串被逐字符拆开的旧 bug
+- **`emulate` 修订**：时区被拒降级 `skipped` / `partial`，不再拖垮视口；geolocation 改用页面级 `page-shim`；`platform` / `mobile` 可单独传
 
-- 修掉独立审计发现的 26 项边界缺陷 + 自评 8 项（坏输入/假成功/超时/截图/状态导入/长任务上限等）
-- **操作面 P0/P1**：修复 shadow 输入与遮挡误报、Ctrl+A 误插字符、prompt 默认值丢失、`upload_file` 单文件路径 bug 等；`emulate` 的时区/地理/平台参数语义更诚实（不再整体失败或静默失效）
+### 🛡️ 稳定性与体验
+
+- 独立审计 26 项 + 自评 8 项修复：`include_*` 开关失效、password 明文回显、observe 漏 iframe / 长行、`select_option` 假成功、父域 cookie 漏导漏清、HAR / 脚本超时等
+- 不抢焦点：`real_drag` / `mouse_control` 不再无条件 `Page.bringToFront`（仅窗口最小化才前置）
+- 大响应 / 长任务有上限：HAR 200KB 不内联、`script_job` 结果 200KB 截断、observe 长行保护
 
 ### ⚠️ 说明与已知边界
 
-- **权限**：新增 `downloads` 权限（用于下载记录；升级时浏览器会提示"管理下载"）；无其它新增权限
-- **环境模拟**：时区覆盖受浏览器协议限制（会如实返回 `skipped`）；地理定位为**页面级模拟**（`page-shim`，可被页面检测，不代表真实定位权限）
-- ARIA 多选目前仅在自建页验证；closed shadow、纯 JS 构造文件的上传、跨域 iframe 读取仍未支持；`press_key` 为兼容保留的合成按键（新代码请用 `real_key`）
+- **新增 `downloads` 权限**（用于下载记录；升级会提示「管理下载」），无其它新增权限
+- 时区覆盖受浏览器协议限制（返回 `skipped`）；地理定位为页面级 `page-shim`（可被页面检测，不代表真实定位权限）
+- ARIA 多选目前仅在自建页验证；closed shadow、纯 JS 构造文件的上传、跨域 iframe 读取未支持；`press_key` 为兼容保留的合成按键（新代码请用 `real_key`）
 
----
+### 下载
 
-## 📦 下载与安装
+文件 | 用途
+--- | ---
+fush-extension-v4.9.51.zip | 扩展本体（解压后「加载已解压的扩展程序」）
+fush-source-v4.9.51.zip | 完整公开源码（含 MCP 服务端，需 npm install 构建）
 
-| 资产 | 说明 |
-|---|---|
-| `fush-extension-v4.9.51.zip` | 浏览器扩展（Chrome / Edge「加载已解压的扩展程序」；**不含** MCP 服务端） |
-| `fush-source-v4.9.51.zip` | 完整公开源码（含 `mcp-server/`，解压后 `cd mcp-server && npm install` 自动构建） |
+### 安装（三步）
 
-### ① 安装扩展
+- 解压 fush-extension-v4.9.51.zip
+- 打开 edge://extensions（Chrome 是 chrome://extensions）→ 开发者模式 → 加载已解压的扩展程序
+- 需要 AI 集成时：解压源码包 → cd mcp-server && npm install → 在 MCP 客户端里配 http://127.0.0.1:18080/mcp
 
-1. 下载 `fush-extension-v4.9.51.zip` 并解压
-2. 打开 `edge://extensions`（Chrome 是 `chrome://extensions`）→ 开启「开发者模式」
-3. 点「加载已解压的扩展程序」→ 选择解压出来的目录（含 `manifest.json` 的那一层）
-4. 扩展 ID 由 `manifest.key` 固定：`gehffcnnfpebmbemfnkoflchkobghjeh`（可据此确认加载的是本项目）
+详见 README / SKILL.md。
 
-### ② 配置 MCP（可选，但推荐）
+### 校验
 
-1. 下载 `fush-source-v4.9.51.zip` 并解压
-2. `cd <解压目录>/mcp-server && npm install`（会自动构建）
-3. 按 README / SKILL.md 配置 MCP 客户端（HTTP 模式默认 `http://127.0.0.1:18080/mcp`）
+- 扩展 ID（manifest.key 固定）：gehffcnnfpebmbemfnkoflchkobghjeh
+- 版本：4.9.51
+- 工具数：104
 
-> 升级提示：新增 `downloads` 权限（用于下载记录），无其它新增权限；更新插件请先移除旧版本再加载新版。
+⚠️ 仅限已授权的安全测试使用。
