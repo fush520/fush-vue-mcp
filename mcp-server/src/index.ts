@@ -206,7 +206,7 @@ register_debug_tools(server);
                 add("native-host", "info", true, "非 Windows：native launcher 仅 Windows 实现（服务端仍可手动启动）");
             }
             return {
-                content: [{ type: "text", text: JSON.stringify({ ok, version: SERVER_VERSION, server: serverInfo, extension: (ext && !ext.error) ? ext : { error: (ext && ext.error) || null }, fileRoot, checks, problems, warnings, hints: problems.length ? ["按 problems 逐项修复后重跑 doctor；版本不一致时先 build → 重启服务 → reload_extension"] : ["一切正常；若单个工具异常，看该工具返回体中的 note/warning/actionVerify"] }, null, 1) }]
+                content: [{ type: "text", text: JSON.stringify({ ok, version: SERVER_VERSION, server: serverInfo, extension: (ext && !ext.error) ? ext : { error: (ext && ext.error) || null }, fileRoot, checks, problems, warnings, hints: problems.length ? ["按 problems 逐项修复后重跑 doctor；版本不一致时先 build → 重启服务 → reload_extension"] : warnings.length ? ["无失败项，但有 warnings → 按 warnings 逐项检查（native host / downloads 权限 / 版本匹配等）；其余正常"] : ["一切正常；若单个工具异常，看该工具返回体中的 note/warning/actionVerify"] }, null, 1) }]
             };
         }
     );
