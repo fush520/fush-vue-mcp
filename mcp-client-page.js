@@ -2013,8 +2013,8 @@ async function waitTabReadyForScript(tabId, timeoutMs = 7000) {
 }
 
 // V4.9.51（2026-12-18 修复）：execute_script 的内层 25s 硬超时必须早于 withDebugger 外层触发，
-// 否则 20s 外层先报 "CDP 命令超时（20s）"、内层 Runtime.terminateExecution 永远到不了 → 报错后脚本继续执行。
-// 外层留 29s（4s 余量给 terminateExecution/返回）；服务端等待 45s（7s 等加载 + 25s 执行 + 余量）。
+// 否则 20s 外层先报 "CDP 命令超时（20s）" → 报错后脚本继续执行（内层 25s 文案根本到不了）。
+// 外层留 29s（余量给超时处理/返回）；服务端等待 60s（7s 等加载 + ~3s 标签解析 + 10s attach + 29s 外层 + 余量）。
 const EXECUTE_SCRIPT_TIMEOUT_MS = 25000;
 const EXECUTE_SCRIPT_DEBUGGER_TIMEOUT_MS = 29000;
 
@@ -2044,7 +2044,7 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta =
             // 用户点掉调试横幅后 onDetach 只回收 debugSessionTabs 那一份，**幽灵计数无任何回收路径**
             // （调试横幅常驻，每次挂起注入再累加一次）。此处加硬超时（25s）；Chrome 扩展 debugger 无权
             // Runtime.terminateExecution（-32000 untrusted），超时后无法强制终止 await 中的脚本 → 文案如实提示。
-            // 25s 内层 < 29s withDebugger 外层 < 45s 服务端，保证调用方拿到明确原因而不是笼统超时
+            // 25s 内层 < 29s withDebugger 外层 < 60s 服务端，保证调用方拿到明确原因而不是笼统超时
             let r;
             try {
                 r = await withHardTimeout(cdpSend(tab.id, 'Runtime.evaluate', {
@@ -2065,11 +2065,12 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta =
                 try {
                     const t = await chrome.tabs.get(tab.id);
                     if (t && t.status === 'loading') {
-                        navHint = '当前标签页正在导航/加载中（tab status=loading）——执行上下文可能已随旧页面销毁，建议等待加载完成（2-3 秒或先 wait_for_selector）后重试';
+                        navHint = '当前标签页正在导航/加载中（tab status=loading）——执行上下文可能已随旧页面销毁，建议等待加载完成（2-3 秒或先 wait_for_selector）后再执行';
                     }
                 } catch (e3) { /* tabs.get 失败（tab 已关等）则不加提示 */ }
                 if (isTimeout) {
-                    throw new Error(`${navHint ? navHint + '。' : ''}代码执行超时（25s，页面内 await 未返回，例如 await new Promise(()=>{})）——已停止等待并释放调试计数；但浏览器禁止扩展强制终止页面内执行，脚本可能仍在后台继续，副作用状态未知。不要自动重试，先检查页面状态（必要时 refresh_page 或关闭标签终止）。长任务请改用 script_job（start/get/cancel，不受 25s 限制；页面刷新/导航会丢 job）。`);
+                    // timeout 分支不拼 navHint（其“等待加载完成后再执行”会与“不要自动重试”冲突；导航态由页面状态检查覆盖）
+                    throw new Error(`代码执行超时（25s，页面内 await 未返回，例如 await new Promise(()=>{})）——已停止等待并释放调试计数；但浏览器禁止扩展强制终止页面内执行，脚本可能仍在后台继续，副作用状态未知。不要自动重试，先检查页面状态（必要时 refresh_page 或关闭标签终止）。长任务请改用 script_job（start/get/cancel，不受 25s 限制；页面刷新/导航会丢 job）。`);
                 }
                 throw navHint ? new Error(`${navHint}。原错误：${(e && e.message) || e}`) : e;
             }

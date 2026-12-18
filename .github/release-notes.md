@@ -56,7 +56,7 @@ Vue 前端逆向 + Web 安全测试工具（Chrome 扩展 + MCP 服务端，104 
 > 版本号仍为 **v4.9.51**（不另发新版）；下方两个 zip 已再次原地替换为修复后的构建，下载地址不变。
 
 - **`execute_script` 超时**：修正 `withDebugger` 外层 20s 先于内层 25s 触发的问题——旧包会让 21s 脚本在 20s 被报错截断，且之后脚本继续执行；现在 25s 内层先到，21s 脚本可成功。Chrome 扩展 debugger 无权 `Runtime.terminateExecution`（-32000 untrusted），超时无法强杀 await 中的脚本；文案如实说明“脚本可能仍在继续、副作用未知、不要自动重试”，并建议长任务改用 `script_job`。
-- **`doctor`**：新增 `node-version`（>=18）与 `native-host`（HKCU Edge/Chrome 注册）检查，`server.node` 回显。
+- **`doctor`**：新增 `node-version`（>=18）与 `native-host`（HKCU Edge/Chrome 2/2 注册 + manifest path 校验；PowerShell 读取避免中文路径乱码），`server.node` 回显。
 - **`get_page_info`**：新增 `windowId` / `windowFocused`（与 `tab_manage` 同口径）。
 - **文档**：README 工具徽章 100→104；`docs/codex安装教程.md` 更新为 4.9.51 / 104 个工具；trae / qoder 补上 Release 下载说明。
 - **`install-native-launcher.bat`**：修 `--generate-only` 的 `: was unexpected at this time.`（exit 255）；新增 `--quiet`、`--uninstall` 与注册后回读校验。

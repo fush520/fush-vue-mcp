@@ -28,15 +28,41 @@ set "QUIET=0"
 
 :parse_args
 if "%~1"=="" goto :args_done
-if /I "%~1"=="--generate-only" set "MODE=generate"
-if /I "%~1"=="--uninstall" set "MODE=uninstall"
-if /I "%~1"=="--quiet" set "QUIET=1"
-if /I "%~1"=="-Quiet" set "QUIET=1"
-if /I "%~1"=="--no-pause" set "QUIET=1"
+if /I "%~1"=="--generate-only" goto :arg_generate
+if /I "%~1"=="--uninstall" goto :arg_uninstall
+if /I "%~1"=="--quiet" goto :arg_quiet
+if /I "%~1"=="-Quiet" goto :arg_quiet
+if /I "%~1"=="--no-pause" goto :arg_quiet
 if /I "%~1"=="--help" goto :help
 if /I "%~1"=="-h" goto :help
+goto :bad_arg
+
+:arg_generate
+if "%MODE%"=="uninstall" goto :bad_combo
+set "MODE=generate"
+goto :next_arg
+
+:arg_uninstall
+if "%MODE%"=="generate" goto :bad_combo
+set "MODE=uninstall"
+goto :next_arg
+
+:arg_quiet
+set "QUIET=1"
+goto :next_arg
+
+:next_arg
 shift
 goto :parse_args
+
+:bad_arg
+echo [x] Unknown argument: "%~1"
+echo Run install-native-launcher.bat --help for usage.
+exit /b 2
+
+:bad_combo
+echo [x] Conflicting modes: --generate-only and --uninstall cannot be combined.
+exit /b 2
 
 :args_done
 if "%MODE%"=="uninstall" goto :do_uninstall

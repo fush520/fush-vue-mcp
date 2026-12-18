@@ -19,7 +19,7 @@
 版本号仍为 **v4.9.51**（不另发新版），Release 资产再次原地替换、下载地址不变。
 
 - **`execute_script` 超时**：修正 `withDebugger` 外层 20s 先于内层 25s 触发的问题——旧包在 20s 报错后页面脚本仍会继续执行；现在 25s 内层先到（21s 脚本可成功）。Chrome 扩展 debugger 无权 `Runtime.terminateExecution`，超时无法强杀 await 中的脚本；文案如实说明“脚本可能仍在继续、副作用未知、不要自动重试”，并建议长任务改用 `script_job`。
-- **`doctor`**：新增 `node-version`（>=18）与 `native-host` 注册检查，`server.node` 回显。
+- **`doctor`**：新增 `node-version`（>=18）与 `native-host` 注册检查（PowerShell 读 HKCU 避免中文路径乱码；要求 Edge+Chrome 2/2 匹配且 manifest path 有效），`server.node` 回显。
 - **`get_page_info`**：新增 `windowId` / `windowFocused`（与 `tab_manage` 同口径）。
 - **文档**：README 工具徽章 100→104；codex 教程更新为 4.9.51 / 104 个工具；trae / qoder 补上 Release 下载说明。
 - **`install-native-launcher.bat`**：修 `--generate-only` 的 `: was unexpected at this time.`（exit 255）；新增 `--quiet`、`--uninstall` 与注册后回读校验。

@@ -178,24 +178,30 @@ register_debug_tools(server);
             // V4.9.51（2026-12-18）：native launcher 注册体检（仅 Windows；缺失只 warn，不影响手动启动）
             if (process.platform === "win32") {
                 const hostJson = path.join(PROJECT_ROOT, "native-messaging-host.json");
-                let hostJsonExists = false; try { hostJsonExists = fs.existsSync(hostJson); } catch { /* 忽略 */ }
-                const targets: Array<[string, string]> = [
-                    ["Edge", "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.adb.http_launcher"],
-                    ["Chrome", "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.adb.http_launcher"],
-                ];
-                const found: string[] = [];
-                for (const [browser, key] of targets) {
-                    try {
-                        const out = execFileSync("reg", ["query", key, "/ve"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
-                        const line = String(out).split(/\r?\n/).find((l) => /REG_SZ/i.test(l)) || "";
-                        const val = line.replace(/^.*?REG_SZ\s+/i, "").trim();
-                        if (val) found.push(val === hostJson ? browser : `${browser}(路径与当前目录不一致)`);
-                    } catch { /* 未注册 */ }
-                }
-                const nativeOk = found.length > 0 && hostJsonExists;
+                let hostJsonExists = false, hostManifestOk = false;
+                try {
+                    hostJsonExists = fs.existsSync(hostJson);
+                    if (hostJsonExists) {
+                        const mj = JSON.parse(fs.readFileSync(hostJson, "utf8"));
+                        hostManifestOk = !!(mj && mj.name === "com.adb.http_launcher" && typeof mj.path === "string" && fs.existsSync(mj.path));
+                    }
+                } catch { /* 忽略 */ }
+                // 注意：不要用 reg.exe + utf8 解码比较——reg 输出走控制台代码页，中文路径会乱码 → 误报“路径不一致”。
+                // 改由一次 PowerShell 读取并比较（路径以 env 传入，输出仅 ASCII 状态 token）。
+                const ps = "$keys=@(@('Edge','HKCU:\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.adb.http_launcher'),@('Chrome','HKCU:\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.adb.http_launcher')); $want=$env:ADB_DOCTOR_HOST_JSON; foreach($p in $keys){ $v=$null; try { $v=(Get-ItemProperty -Path $p[1] -ErrorAction Stop).'(default)' } catch {}; if($v){ if($v -eq $want){ Write-Output ($p[0]+'|ok') } else { Write-Output ($p[0]+'|mismatch') } } else { Write-Output ($p[0]+'|missing') } }";
+                let psOut = "";
+                try {
+                    psOut = String(execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 8000, env: { ...process.env, ADB_DOCTOR_HOST_JSON: hostJson } }) || "");
+                } catch { psOut = ""; }
+                const states: Record<string, string> = {};
+                for (const line of psOut.split(/\r?\n/)) { const m = /^(Edge|Chrome)\|(ok|mismatch|missing)$/.exec(line.trim()); if (m) states[m[1]] = m[2]; }
+                const okBrowsers = ["Edge", "Chrome"].filter((b) => states[b] === "ok");
+                const mismatch = ["Edge", "Chrome"].filter((b) => states[b] === "mismatch");
+                const missing = ["Edge", "Chrome"].filter((b) => states[b] !== "ok" && states[b] !== "mismatch");
+                const nativeOk = okBrowsers.length === 2 && hostManifestOk;
                 add("native-host", "warn", nativeOk,
-                    nativeOk ? `已注册 ${found.length}/2（${found.join("、")}）`
-                        : `未注册 Native Messaging host 或缺少 manifest（已注册: ${found.join("、") || "无"}；native-messaging-host.json: ${hostJsonExists ? "有" : "无"}）——如需“开插件即自动拉起 HTTP 服务”，运行 install-native-launcher.bat；不影响手动启动`);
+                    nativeOk ? `已注册并校验 2/2（${okBrowsers.join("、")}）`
+                        : `未全部校验通过（匹配: ${okBrowsers.join("、") || "无"}${mismatch.length ? `；路径不一致: ${mismatch.join("、")}` : ""}${missing.length ? `；未注册/读不到: ${missing.join("、")}` : ""}；native-messaging-host.json: ${hostManifestOk ? "有效" : hostJsonExists ? "无效（path 不存在或内容不对）" : "无"}）——如需“开插件即自动拉起 HTTP 服务”，运行 install-native-launcher.bat；不影响手动启动`);
             } else {
                 add("native-host", "info", true, "非 Windows：native launcher 仅 Windows 实现（服务端仍可手动启动）");
             }

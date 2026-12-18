@@ -92,7 +92,7 @@ description: 用 Fush Vue MCP 在真实 Edge 浏览器里做 Web 安全测试 / 
 - 会话状态：`export_storage_state(file_path=...)`。
 
 ### 4.5 长任务 / 异步脚本
-- `execute_script` 有 25s 硬超时（设计使然）。长任务用 **`script_job`**：
+- `execute_script` 有 25s 硬超时；**超时后扩展无权强制终止页面内 await 脚本，脚本可能仍在后台继续、副作用未知** → 不要自动重试，先检查页面状态（必要时 refresh_page/关闭标签）；长任务用 **`script_job`**：
   - `action:"start", code:"... await ...; return {...}"` → 立即返回 `jobId`；
   - `action:"get", job_id, wait_ms:5000` → 轮询到结束（`state: done|error` + `result`/`error`）；
   - `action:"cancel"` 仅置取消标志（JS 无法强杀 Promise）：脚本里用 `window.__ADB_JOB_CANCELLED(__JOB_ID__)` 轮询自行退出（`__JOB_ID__` 会被替换成真实 id）；

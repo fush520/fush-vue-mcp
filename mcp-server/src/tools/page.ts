@@ -285,7 +285,7 @@ server.tool(
 // 12. 执行JavaScript代码
 server.tool(
   "execute_script",
-  "在页面上下文中执行JavaScript代码。默认作用于**最近聚焦窗口的活动标签页**（活动标签是内部页/新标签页时回退到最近访问的 http 标签，回包 executedOn.activeTabFallback=true 标明）；可传 tab_id/hostname 指定目标。若目标标签正在导航/加载，会先等加载完成（最多 7s）再执行——避免脚本落在旧文档上。**短任务硬超时 25s**：超时会调用 Runtime.terminateExecution 并返回明确错误；超时前可能已产生副作用，**不要自动重试**；长任务请改用 script_job。回包带 executedOn（实际执行页面的 URL/readyState；脚本结果不可读或 urlMismatch 时特别要看）——**不要假设 result 来自你想要的页面**。【证据边界】返回成功仅代表脚本执行未抛异常，不代表页面状态符合预期（副作用可能被页面拦截/异步回滚）；返回失败或超时也不代表副作用未发生——关键写操作后用 get_semantic_dom/screenshot 复核状态",
+  "在页面上下文中执行JavaScript代码。默认作用于**最近聚焦窗口的活动标签页**（活动标签是内部页/新标签页时回退到最近访问的 http 标签，回包 executedOn.activeTabFallback=true 标明）；可传 tab_id/hostname 指定目标。若目标标签正在导航/加载，会先等加载完成（最多 7s）再执行——避免脚本落在旧文档上。**短任务硬超时 25s**：超时会停止等待并返回明确错误；Chrome 扩展**无权强制终止**页面内 await 脚本（脚本可能仍在后台继续），超时前可能已产生副作用，**不要自动重试**；长任务请改用 script_job。回包带 executedOn（实际执行页面的 URL/readyState；脚本结果不可读或 urlMismatch 时特别要看）——**不要假设 result 来自你想要的页面**。【证据边界】返回成功仅代表脚本执行未抛异常，不代表页面状态符合预期（副作用可能被页面拦截/异步回滚）；返回失败或超时也不代表副作用未发生——关键写操作后用 get_semantic_dom/screenshot 复核状态",
   {
     code: z.string().describe("要执行的JavaScript代码"),
     world: z.enum(["MAIN", "ISOLATED"]).optional().describe("执行环境：MAIN(页面主世界)或ISOLATED(隔离环境)"),
@@ -299,8 +299,9 @@ server.tool(
       // 对照同文件的 HOOK_ROUTE_ARRAY 早已显式传 0 禁用重试（防二次 enable 冲突）。
       // V4.9.49：withMeta=true → 客户端回带 executedOn（脚本实际执行页面的 location.href/readyState）。
       // 实测踩坑：导航后不传 tab_id 跑脚本，脚本落在旧文档、返回上一页内容，差点当目标文档。
-      // V4.9.51（2026-12-18）：客户端 25s 内层 -> 29s withDebugger -> 服务端 45s（覆盖最多 7s 等加载 + 25s 执行 + 余量）
-      const raw: any = await sendToBrowserRetry("EXECUTE_SCRIPT", { code, world, tabId, hostname, withMeta: true }, 45000, 0);
+      // V4.9.51（2026-12-18）：客户端 25s 内层 -> 29s withDebugger -> 服务端 60s
+      // （覆盖最多 7s 等加载 + ~3s 标签解析 + 10s attach + 29s 外层 + 余量）
+      const raw: any = await sendToBrowserRetry("EXECUTE_SCRIPT", { code, world, tabId, hostname, withMeta: true }, 60000, 0);
       const isEnvelope = !!(raw && typeof raw === "object" && raw.__adbExec === true);
       const result = isEnvelope ? raw.value : raw;
       const executedOn = isEnvelope ? raw.executedOn : undefined;

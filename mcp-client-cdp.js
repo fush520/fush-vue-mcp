@@ -541,8 +541,8 @@ async function withDebugger(tabId, fn, opts = {}) {
     try {
         await withHardTimeout(cdpAcquire(tabId), CDP_ATTACH_TIMEOUT_MS, cdpTimeoutHint(tabId, 'CDP attach', CDP_ATTACH_TIMEOUT_MS));
         acquired = true;
-        // V4.9.51（2026-12-18 修复）：允许调用方覆盖命令硬超时。execute_script 内层 25s 必须先于外层触发并
-        // 执行 Runtime.terminateExecution；否则外层 20s 先拒绝 → 报错后页面脚本仍在跑（实测 22s 脚本 +23s 完成）。
+        // V4.9.51（2026-12-18 修复）：允许调用方覆盖命令硬超时。execute_script 内层 25s 必须先于外层触发
+        // （并以其超时文案返回）；否则外层 20s 先拒绝 → 报错后页面脚本仍在跑（实测 22s 脚本 +23s 完成）。
         const cmdTimeoutMs = Number(opts && opts.cmdTimeoutMs) || CDP_CMD_TIMEOUT_MS;
         const cmdTimeoutMessage = (opts && opts.cmdTimeoutMessage) || cdpTimeoutHint(tabId, 'CDP 命令', cmdTimeoutMs);
         return await withHardTimeout(fn(), cmdTimeoutMs, cmdTimeoutMessage);
