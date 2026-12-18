@@ -71,6 +71,10 @@ export interface ClickElementPayload {
   observeTimeout?: number;
   /** V4.9.51：strict fail-closed——元素不可见/尺寸为 0/中心被遮挡时拒绝派发合成点击（返回 isError + strictBlocked） */
   strict?: boolean;
+  /** V4.9.51d：selector 路径先等元素出现的最长毫秒（默认 1500；0=不等待） */
+  wait?: number;
+  /** V4.9.51d：合成点击的修饰键（仅让 MouseEvent 的 ctrlKey/shiftKey/metaKey/altKey 生效） */
+  modifiers?: string[];
   }
 
 /** `DEBUG_CONTROL` → `debugControl()` */
@@ -161,6 +165,8 @@ export interface FillInputPayload {
     clear?: boolean;
     /** V4.9.50：a11y 快照 ref（与 selector 二选一；先 trusted 点击聚焦再填值） */
     ref?: string;
+    /** V4.9.51d：selector 路径先等输入框出现的最长毫秒（默认 1500；0=不等待） */
+    wait?: number;
     observe?: boolean | string;
   /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
   observeTimeout?: number;
@@ -396,6 +402,8 @@ export interface RealClickPayload {
   y?: number;
   ref?: string;
   dblClick?: boolean;
+  /** V4.9.51d：指针修饰键（Control/Ctrl、Shift、Alt、Meta/Command） */
+  modifiers?: string[];
   wait?: number;
   index?: number;
   onDialog?: string;
@@ -424,6 +432,8 @@ export interface RealDragPayload {
     easing?: string;
     jitter?: number;
     button?: string;
+    /** V4.9.51d：指针修饰键（CDP Input.dispatchMouseEvent modifiers） */
+    modifiers?: string[];
     observe?: boolean | string;
   /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
   observeTimeout?: number;
@@ -447,6 +457,8 @@ export interface MouseControlPayload {
     easing?: string;
     jitter?: number;
     button?: string;
+    /** V4.9.51d：指针修饰键（CDP Input.dispatchMouseEvent modifiers） */
+    modifiers?: string[];
     clickCount?: number;
 }
 
@@ -495,6 +507,8 @@ export interface RealTypePayload {
 /** `REFRESH_PAGE` → `refreshPage()` */
 export interface RefreshPagePayload {
     hardRefresh?: boolean;
+    /** V4.9.51d：刷新后等待加载完成的最长毫秒（默认 10000；0=不等） */
+    wait?: number;
 }
 
 /** `SCROLL_PAGE` → `scrollPage()` */
@@ -566,6 +580,8 @@ export interface SelectOptionPayload {
   values?: string[];
   /** V4.9.51c：多选——按显示文本列表选择；与 value/label 互斥 */
   labels?: string[];
+  /** V4.9.51d：selector 路径先等下拉控件出现的最长毫秒（默认 1500；0=不等待） */
+  wait?: number;
   observe?: boolean | string;
   /** V4.9.51：observe 观察窗毫秒（默认 900；300–5000；长窗可捕捉 >900ms 延迟导航/异步渲染） */
   observeTimeout?: number;

@@ -1009,12 +1009,12 @@ async function getPageForms({ tabId, hostname } = {}) {
     });
 }
 
-// 自动填充表单
+// 自动填充表单（legacy）
 async function autoFillForm({ formIndex = 0, values, tabId, hostname }) {
+    // V4.9.51d（调研 P0）：旧入口标 legacy（新代码用 fill_input / select_option）；原实现 input.value= 直写
+    // 会绕过 React tracker，且全未命中仍 success:true。现改用 native setter + InputEvent，逐项回读并如实报 failed/notFound。
     const tab = await requireTab({ tabId, hostname });
-    
     return new Promise((resolve, reject) => {
-        // S3 双执行守卫（bug-hunt 2026-10-13）：保证"填表"只执行一次
         const dupTok = '__adbk_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         adbExecuteScript({
             target: { tabId: tab.id },
@@ -1023,23 +1023,46 @@ async function autoFillForm({ formIndex = 0, values, tabId, hostname }) {
                 try { window[__tok] = 1; } catch (e) { /* window 冻结：fail-open 放行 */ }
                 const forms = Array.from(document.querySelectorAll('form, [class*="form"], [class*="login"]'));
                 const form = forms[idx];
-                if (!form) {
-                    return { error: `未找到表单 ${idx}` };
-                }
-                
-                const filled = [];
+                if (!form) return { error: `未找到表单 ${idx}` };
+                const filled = [], failed = [], notFound = [];
                 for (const [selector, value] of Object.entries(vals)) {
                     const input = form.querySelector(selector) || document.querySelector(selector);
-                    if (input) {
+                    if (!input) { notFound.push(selector); continue; }
+                    const tag = input.tagName;
+                    if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+                        failed.push({ selector, error: '不是 input/textarea（下拉/复选用 select_option / fill_input）' });
+                        continue;
+                    }
+                    try {
                         input.focus();
-                        input.value = value;
-                        input.dispatchEvent(new Event('input', { bubbles: true }));
-                        input.dispatchEvent(new Event('change', { bubbles: true }));
-                        filled.push({ selector, value });
+                        const win = input.ownerDocument.defaultView || window;
+                        const proto = tag === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+                        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                        const strVal = value == null ? '' : String(value);
+                        if (desc && desc.set) desc.set.call(input, strVal); else input.value = strVal;
+                        let ev;
+                        try { ev = new win.InputEvent('input', { bubbles: true, data: strVal, inputType: 'insertText' }); }
+                        catch (e) { ev = new win.Event('input', { bubbles: true }); }
+                        input.dispatchEvent(ev);
+                        input.dispatchEvent(new win.Event('change', { bubbles: true }));
+                        try { if (input.__vue__ && typeof input.__vue__.$emit === 'function') input.__vue__.$emit('input', strVal); } catch (e) { /* 忽略 */ }
+                        const after = String(input.value === undefined || input.value === null ? '' : input.value);
+                        const isPw = tag === 'INPUT' && input.type === 'password';
+                        if (after === strVal) filled.push({ selector, ...(isPw ? { valueMasked: true, valueLength: after.length } : { value: after }) });
+                        else failed.push({ selector, expectedLength: strVal.length, actualLength: after.length, error: '回读不一致（被 maxlength/type 约束或页面脚本改写）' });
+                    } catch (e) {
+                        failed.push({ selector, error: String((e && e.message) || e) });
                     }
                 }
-                
-                return { success: true, filled };
+                return {
+                    success: failed.length === 0 && notFound.length === 0 && filled.length > 0,
+                    filled,
+                    ...(failed.length ? { failed } : {}),
+                    ...(notFound.length ? { notFound } : {}),
+                    ...(filled.length === 0 ? { error: '没有字段被填充（选择器未命中或不是 input/textarea）' } : {}),
+                    legacy: true,
+                    note: 'auto_fill_form 仅兼容旧调用；建议改用 fill_input / select_option（支持 ref、下拉/复选、回读）'
+                };
             },
             args: [dupTok, formIndex || 0, values || {}],
             world: 'MAIN'

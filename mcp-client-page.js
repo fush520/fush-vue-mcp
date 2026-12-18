@@ -223,7 +223,28 @@ function tabTargetMeta(tab, requested = {}, actualUrlOverride) {
 // 该函数同时是 sendCurrentPageInfo 被动上报（切标签/加载完成触发）的执行体——原激活行为
 // 导致"用户切到 newtab 被弹回 http 标签"事故）
 async function getPageInfo(data = {}) {
-    const tab = await requireTab(data, true);
+    let tab;
+    try { tab = await requireTab(data, true); }
+    catch (e) {
+        // V4.9.51d（调研 P0）：new_tab(wait:0) 刚创建时 tab.url 可能为空/pending——requireTab 会因 !tab.url 抛错。
+        // 对显式 tabId 给最小就绪信息（status/pendingUrl），让「new_tab → get_page_info」在加载中也能用。
+        if (data && typeof data.tabId === 'number') {
+            try {
+                const t = await chrome.tabs.get(data.tabId);
+                if (t && (!t.url || t.pendingUrl)) return {
+                    url: t.url || t.pendingUrl || '',
+                    pendingUrl: t.pendingUrl || '',
+                    title: t.title || '',
+                    tabId: t.id,
+                    status: t.status || '',
+                    isActive: !!t.active,
+                    ...(typeof t.windowId === 'number' ? { windowId: t.windowId } : {}),
+                    ...(t.status !== 'complete' ? { note: '标签仍在加载（url 为空/pending）——这是最小就绪信息；稍后再 get_page_info 或 wait_for_selector' } : {})
+                };
+            } catch (e2) { /* fallthrough */ }
+        }
+        throw e;
+    }
 
     try {
         let focusedWindowId = null;
@@ -243,6 +264,8 @@ async function getPageInfo(data = {}) {
             search: url.search,
             hash: url.hash,
             tabId: tab.id,
+            status: tab.status || '',
+            ...(tab.pendingUrl ? { pendingUrl: tab.pendingUrl } : {}),
             isActive: !!tab.active, // V4.9.9.3（审计）：回退场景可能返回非活动标签——标记供 AI 判断"当前页"语义
             // V4.9.51（2026-12-18）：active 是按窗口的（多窗口各有 active 标签）；补 windowId/windowFocused，
             // 与 tab_manage(list) 同口径，避免多窗口下 get_page_info 的 isActive 歧义。
@@ -258,6 +281,7 @@ async function getPageInfo(data = {}) {
             url: tab.url,
             title: tab.title,
             tabId: tab.id,
+            status: tab.status || '',
             ...(typeof tab.windowId === 'number' ? { windowId: tab.windowId } : {})
         };
     }
@@ -1527,7 +1551,7 @@ async function toggleScript({ scriptId, enabled, tabId, hostname: targetHostname
 // 用途：多标签并行测试、拖拽/滑块类验证需要干净页面、避免改动用户正在用的标签。
 // V4.9.40（独立验收 Y3）：**必须给 url**——默认 about:blank 是死路：
 // resolveTab 只接受 http(s)，navigate_to 等页面工具接不上，而且当前没有 close_tab 可关。
-async function newTab({ url, active = false } = {}) {
+async function newTab({ url, active = false, wait = 0 } = {}) {
     if (!url) {
         throw new Error('new_tab 必须提供 url（V4.9.40 验收：about:blank 标签不会被页面工具接管——resolveTab 只接受 http(s)，且没有 close_tab 可关，只能手动关）');
     }
@@ -1537,6 +1561,23 @@ async function newTab({ url, active = false } = {}) {
     if (!/^(https?:\/\/|file:\/\/)/i.test(target)) {
         throw new Error('new_tab 只接受 http(s):// 或 file:// 的 URL（收到: ' + target.slice(0, 80) + '）');
     }
+    // V4.9.51d（调研 P0）：可选 wait —— 等页面加载完成（status=complete）或超时；不传 wait 保持旧异步行为。
+    const awaitReadyIfAsked = async (res) => {
+        if (!(wait > 0) || typeof res.tabId !== 'number') return res;
+        let r = null;
+        try { r = await waitForTabNavigation(res.tabId, { prevUrl: '', timeoutMs: wait }); } catch (e) { /* 忽略 */ }
+        const t = r && r.tab;
+        const status = (t && t.status) || res.status || '';
+        const loaded = status === 'complete';
+        return {
+            ...res,
+            status,
+            loaded,
+            stillLoading: status === 'loading',
+            waitedMs: r ? r.waitedMs : 0,
+            note: loaded ? '已等到页面加载完成（status=complete）' : `等待 ${wait}ms 后页面仍未加载完成（status=${status || '?'}）——可继续 wait_for_selector/get_page_info 复核`
+        };
+    };
     // V4.9.49（实测）：浏览器窗口未聚焦/最小化时 chrome.tabs.create 不传 windowId 可能报
     // "No current window"（SW 找不到 current window）——回退到 lastFocused / 任意普通窗口。
     let tab;
@@ -1559,27 +1600,29 @@ async function newTab({ url, active = false } = {}) {
             try { created = await chrome.windows.create({ url: target, focused: !!active }); } catch (e4) { /* 下方统一报错 */ }
             const t0 = created && created.tabs && created.tabs[0];
             if (!t0) throw e;
-            return {
+            return await awaitReadyIfAsked({
                 success: true,
                 tabId: t0.id,
                 url: t0.url || target,
                 pendingUrl: t0.pendingUrl || '',
+                status: t0.status || '',
                 active: !!active,
                 windowId: created.id,
                 windowCreated: true,
                 note: '浏览器原本没有任何窗口——已新开窗口承载；页面加载是异步的，紧接着操作前先 get_page_info/wait_for_selector 确认已就绪'
-            };
+            });
         }
         tab = await chrome.tabs.create({ url: target, active: !!active, windowId: win.id });
     }
-    return {
+    return await awaitReadyIfAsked({
         success: true,
         tabId: tab.id,
         url: tab.url || target,
         pendingUrl: tab.pendingUrl || '',
+        status: tab.status || '',
         active: !!active,
         note: '页面加载是异步的——紧接着操作前先 get_page_info/wait_for_selector 确认已就绪'
-    };
+    });
 }
 
 // 标签页管理（V4.9.41，对齐 chrome-devtools 的 list_pages/select_page/close_page）：
@@ -2257,11 +2300,28 @@ async function listAvailableScripts({ category = 'all' } = {}) {
 }
 
 // 刷新页面
-async function refreshPage({ hardRefresh = false, tabId, hostname } = {}) {
+async function refreshPage({ hardRefresh = false, tabId, hostname, wait = 10000 } = {}) {
     const tab = await requireTab({ tabId, hostname });
-    
+    const prevUrl = tab.url || '';
     await chrome.tabs.reload(tab.id, { bypassCache: hardRefresh });
-    return { success: true };
+    let ready = null;
+    if (wait > 0) {
+        // V4.9.51d（调研 P0）：刷新后等加载完成（或 wait 超时）再返回——不再“刷新即 success”而不给就绪状态。
+        const r = await waitForTabNavigation(tab.id, { prevUrl, timeoutMs: wait });
+        const t = r.tab;
+        ready = {
+            status: (t && t.status) || '',
+            loaded: !!(t && t.status === 'complete'),
+            stillLoading: !!(t && t.status === 'loading'),
+            waitedMs: r.waitedMs,
+            timedOut: !!r.timedOut
+        };
+    }
+    return {
+        success: true,
+        ...(ready || {}),
+        ...(ready && !ready.loaded ? { note: `等待 ${wait}ms 后页面仍未加载完成（status=${ready.status || '?'}）——请用 get_page_info/wait_for_selector 复核；刷新本身已发出` } : {})
+    };
 }
 
 // ============== V4.9.46：请求拦截规则（规则式改包 / mock / 阻断） ==============

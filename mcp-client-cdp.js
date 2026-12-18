@@ -6,6 +6,22 @@
 // 并解锁全页截图能力。代价：attach 期间页面顶部短暂显示"正在调试"横幅——渗透场景可接受。
 // 设计参照 chrome-devtools-mcp / mcp-chrome 的做法（CDP 真实输入 + 语义 DOM 快照）。
 
+// V4.9.51d（调研 P0）：指针动作修饰键 → CDP Input.dispatchMouseEvent modifiers 位（Alt=1 Ctrl=2 Meta=4 Shift=8）
+function pointerModifierBits(mods) {
+    let bits = 0;
+    for (const raw of (Array.isArray(mods) ? mods : (mods ? [mods] : []))) {
+        const m = String(raw || '').toLowerCase();
+        if (m === 'alt') bits |= 1;
+        else if (m === 'control' || m === 'ctrl') bits |= 2;
+        else if (m === 'meta' || m === 'command') bits |= 4;
+        else if (m === 'shift') bits |= 8;
+    }
+    return bits;
+}
+function pointerModifierFlags(mods) {
+    const b = pointerModifierBits(mods);
+    return { altKey: !!(b & 1), ctrlKey: !!(b & 2), metaKey: !!(b & 4), shiftKey: !!(b & 8) };
+}
 // 统一定位 helper：支持 text= 语法、等待出现、滚动到可见、返回中心坐标（供 CDP 使用）
 async function resolveInteractionTarget({ selector, x, y, wait = 3000, index = 0, tab: presetTab, tabId, hostname }) {
     // V4.9.1：支持外部传入已解析的目标 tab（审计 M3）——避免"坐标在活动页测量、操作却在目标页执行"的跨窗口错位
@@ -767,6 +783,9 @@ function withActionProbe(tabId, actionFn, opts = {}) {
 }
 async function withActionProbeInner(tabId, actionFn, { settleMs = 250, dialogPolicy = '', dialogPromptText, observe = false, observeWindowMs = 900 } = {}) {
     const actionStart = Date.now();   // V4.9.18（B1）：动作起点——收集"本次动作产生的新请求"用
+    let tabsBefore = null;   // V4.9.51d（调研 P0）：记录动作前标签集，用于 actionVerify.newTabs
+    let newTabsProbeError = '';
+    try { const ids = (await chrome.tabs.query({})).map(t => t.id); tabsBefore = ids.length ? ids : null; } catch (e) { newTabsProbeError = String((e && e.message) || e).slice(0, 120); }
     const obsEnabled = observe === true || observe === 'compact' || observe === 'full';
     // V4.9.51（自评 #8）：observe 观察窗可调（默认 900ms 保持原行为；显式设更长可捕捉 >900ms 的延迟导航/异步渲染）
     const obsCap = Math.max(300, Math.min(5000, Number(observeWindowMs) || 900));
@@ -1010,6 +1029,16 @@ async function withActionProbeInner(tabId, actionFn, { settleMs = 250, dialogPol
             } catch (e) { observed = { error: 'observe 采集失败: ' + String((e && e.message) || e).slice(0, 160) }; }
         }
         // armed=false 时探针没装上——verify 置 null（不返回"未导航"的假信号，区分"没导航"与"没探针"）
+        // V4.9.51d（调研 P0）：动作期间新出现的标签（target=_blank / window.open）→ actionVerify.newTabs
+        let newTabs = [];
+        if (tabsBefore) {
+            try {
+                const tabsAfter = await chrome.tabs.query({});
+                newTabs = (tabsAfter || []).filter(t => !tabsBefore.includes(t.id)).map(t => ({
+                    tabId: t.id, url: t.url || t.pendingUrl || '', title: t.title || '', windowId: t.windowId, active: !!t.active
+                }));
+            } catch (e) { newTabsProbeError = String((e && e.message) || e).slice(0, 120); }
+        }
         const verify = armed ? {
             navigated: nav.length > 0,
             ...(lastUrl ? { navigatedToUrl: lastUrl } : {}),
@@ -1019,6 +1048,10 @@ async function withActionProbeInner(tabId, actionFn, { settleMs = 250, dialogPol
                 ...(probe.sameDocUrl ? { sameDocumentUrl: probe.sameDocUrl } : {})
             } : {}),
             ...(probe.frameFilterDisabled ? { frameFilterDisabled: true } : {}),     // V4.9.28：未按帧过滤（导航可能来自 iframe）
+            ...((tabsBefore === null || newTabsProbeError) ? { newTabsProbeUnavailable: true, ...(newTabsProbeError ? { newTabsProbeError } : {}) } : (newTabs.length ? {
+                newTabs,
+                newTabWarning: '动作期间出现了新标签（target=_blank / window.open）——若下一步不传 tab_id 可能落到新标签；请显式指定 tab_id，或先 tab_manage(list) 查看'
+            } : {})),
             ...(pageVisibility ? {
                 pageVisibility,
                 // 判据本身回传给调用方——上一版把 note 挂在
@@ -1256,7 +1289,7 @@ function applyClickWarnings(out, target, index = 0) {
 // ref 路径的真实点击（2026-10-13，映射 chrome-devtools-mcp 的 uid 点击）：a11y 快照引用 → 元素 →
 // 与 selector 路径一致的滚动/取点/派发行为。取点逻辑（中心优先、九点候选、祖先命中不算、视口外跳过）
 // 与 resolveInteractionTarget 的注入**保持同步——修改任一处需同时改另一处**。
-async function realClickByRef({ ref, dblClick = false, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe = false, strict = false }) {
+async function realClickByRef({ ref, dblClick = false, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe = false, strict = false, modifiers }) {
     const tab = await requireTab({ tabId, hostname });
     const action = () => withDebugger(tab.id, async () => {
         // V4.9.51d（CDP 层审计实测）：与 selector 路径一致——先释放 mouse_control 残留的按下态，
@@ -1459,7 +1492,8 @@ async function realClickByRef({ ref, dblClick = false, onDialog, dialogPromptTex
             };
         }
         // 派发点击（与 selector 路径同序列：mousemove → press → release）
-        const opts = { x: info.x, y: info.y, button: 'left' };
+        const modBits = pointerModifierBits(modifiers);
+        const opts = { x: info.x, y: info.y, button: 'left', ...(modBits ? { modifiers: modBits } : {}) };
         await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...opts, clickCount: 0 });
         if (dblClick) {
             await cdpSend(tab.id, 'Input.dispatchMouseEvent', { ...opts, type: 'mousePressed', buttons: 1, clickCount: 1 });
@@ -1499,10 +1533,10 @@ async function realClickByRef({ ref, dblClick = false, onDialog, dialogPromptTex
 
 // 真实点击（isTrusted=true）：mousemove → mousedown → mouseup 完整序列；
 // 双击为两段式 press/release（clickCount 1→2），与真实双击事件流一致
-async function realClick({ selector, x, y, ref, dblClick = false, wait = 3000, index = 0, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe = false, strict = false }) {
+async function realClick({ selector, x, y, ref, dblClick = false, wait = 3000, index = 0, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe = false, strict = false, modifiers }) {
     // ref 路径（2026-10-13）：a11y 快照引用——无选择器歧义，优先于 selector/坐标
     if (ref) {
-        return realClickByRef({ ref, dblClick, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe, strict });
+        return realClickByRef({ ref, dblClick, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, _noProbe, strict, modifiers });
     }
     const target = await resolveInteractionTarget({ selector, x, y, wait, index, tabId, hostname });
     // V4.9.51：strict fail-closed——命中点/视口/禁用自检不通过则不派发任何鼠标事件
@@ -1535,7 +1569,8 @@ async function realClick({ selector, x, y, ref, dblClick = false, wait = 3000, i
                 mousePressedTabs.delete(target.tab.id);
                 mouseLastPos.delete(target.tab.id);
             }
-            const opts = { x: target.x, y: target.y, button: 'left' };
+            const modBits = pointerModifierBits(modifiers);
+            const opts = { x: target.x, y: target.y, button: 'left', ...(modBits ? { modifiers: modBits } : {}) };
             if (target.via === 'selector') {
                 await cdpSend(target.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...opts, clickCount: 0 });
             }
@@ -1588,7 +1623,7 @@ async function realClick({ selector, x, y, ref, dblClick = false, wait = 3000, i
         // attach 阶段失败 → 一个输入事件都未发出，安全回退 DOM 合成点击。
         // 钉住 target.tab.id（不传 hostname，避免点击已切前后落到别的标签）、透传 onDialog。
         try {
-            const fb = await clickElement({ selector, x, y, dblClick, index, onDialog, dialogPromptText, observe, observeTimeout, tabId: target.tab.id });
+            const fb = await clickElement({ selector, x, y, dblClick, index, onDialog, dialogPromptText, observe, observeTimeout, tabId: target.tab.id, modifiers });
             if (!fb || fb.error) throw new Error(String((fb && fb.error) || 'DOM 点击返回错误'));
             return {
                 ...fb,
@@ -1860,8 +1895,9 @@ async function getSelectorViewportCenter(tabId, selector) {
 //       滑块最常用：dx = 缺口X - 滑块X）
 // 失败安全：一旦按下鼠标，无论后续哪一步抛错都**保证发出 mouseReleased**——否则页面会卡在
 // "按住"状态，后续所有交互都乱（这是合成拖拽最常见的坑）。
-async function realDrag({ selector, x, y, toSelector, toX, toY, dx, dy, steps = 24, durationMs = 800, easing = 'human', jitter = 1.5, button = 'left', wait = 3000, index = 0, holdBeforeReleaseMs = 0, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname }) {
+async function realDrag({ selector, x, y, toSelector, toX, toY, dx, dy, steps = 24, durationMs = 800, easing = 'human', jitter = 1.5, button = 'left', modifiers, wait = 3000, index = 0, holdBeforeReleaseMs = 0, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname }) {
     const t0All = Date.now();
+    const ptrModField = (() => { const b = pointerModifierBits(modifiers); return b ? { modifiers: b } : {}; })();
     // V4.9.40（独立验收 R1/Y6）：**终点形式必须恰好一种**——原实现按 if/else 优先级静默取值，
     // 混用（如给 to_x 又给 dy）时被忽略的参数不报错、语义被悄悄改写（实测 to_x=500 + dy=0 → 原地不动）。
     const toForms = [
@@ -2027,15 +2063,15 @@ async function realDrag({ selector, x, y, toSelector, toX, toY, dx, dy, steps = 
             pressed = true;
             // V4.9.51e：button 位掩码（left=1/right=2/middle=4）——原来恒发 buttons:1，Chrome 会把 button 位 OR 进去
             // （实测右键 mousedown buttons=3、中键=5）。hover 用 button:'none' 避免未按下时误带按键位。
-            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, button: 'none', buttons: 0, clickCount: 0 });
-            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button, buttons: mouseButtonMask(button), clickCount: 1 });
+            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, button: 'none', buttons: 0, clickCount: 0, ...ptrModField });
+            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button, buttons: mouseButtonMask(button), clickCount: 1, ...ptrModField });
             for (const p of path) {
                 // V4.9.49（后台拖拽被拖慢）：实测在后台标签上"先真点过可聚焦元素（button/input）"后，
                 // 单条 mouseMoved 的 CDP 回包能拖到 ~500ms → 800ms 轨迹跑成 6s+ 并撞 5s 硬期限被截断。
                 // CDP 命令按会话顺序处理，所以这里给 ack 设 25ms 上限：超时就继续下一步（不阻塞节奏）；
                 // cdpSend 若**明确 reject**（会话断开等），Promise.race 会立刻 reject → 走 catch 兜底释放。
                 await Promise.race([
-                    cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 }),
+                    cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0, ...ptrModField }),
                     new Promise(r => setTimeout(r, 25))
                 ]);
                 // 硬期限检查：被节流时单步 setTimeout 会被拉长到秒级，继续逐点发会撞服务端超时
@@ -2046,10 +2082,10 @@ async function realDrag({ selector, x, y, toSelector, toX, toY, dx, dy, steps = 
             }
             if (truncated) {
                 // 截断也要把轨迹补到终点（保证 mouseReleased 的落点正确）
-                await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 });
+                await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0, ...ptrModField });
             }
             if (holdBeforeReleaseMs > 0) await new Promise(r => setTimeout(r, holdBeforeReleaseMs));
-            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastPt.x, y: lastPt.y, button, buttons: 0, clickCount: 1 });
+            await cdpSend(from.tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastPt.x, y: lastPt.y, button, buttons: 0, clickCount: 1, ...ptrModField });
             pressed = false;
             // V4.9.49：读回事件送达计数（仅在后台探针装入成功时）
             let eventsReceived = null;
@@ -2159,7 +2195,7 @@ function mousePendingState(tabId) {
 //  · 补 bringToFront + 焦点恢复租约（后台标签的输入会被吞，与 real_drag 同策略）
 //  · 补硬期限 / drag 视口钳制 / tabActive 警告 —— 原实现隐藏窗口下 down/move/up **全 success 但页面什么都没收到**，且无任何警告
 //  · move 带 buttons=1（按下态记忆），见 mousePressedTabs
-async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 800, easing = 'human', jitter = 1.5, button = 'left', clickCount = 1, tabId, hostname }) {
+async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 800, easing = 'human', jitter = 1.5, button = 'left', clickCount = 1, modifiers, tabId, hostname }) {
     const tab = await requireTab({ tabId, hostname });
     // V4.9.49：up 省略坐标时按"最后位置"释放（此前默认 (0,0) 会把释放点打到页面左上角）
     const lastPos = mouseLastPos.get(tab.id);
@@ -2167,6 +2203,7 @@ async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 8
     const py = Number.isFinite(y) ? y : (action === 'up' && lastPos ? lastPos.y : 0);
     const t0 = Date.now();
     return withDebugger(tab.id, async () => {
+        const ptrModField = (() => { const b = pointerModifierBits(modifiers); return b ? { modifiers: b } : {}; })();
         // V4.9.49（实测反馈：抢窗口/抢标签）：与 real_drag 同策略——**不无条件 Page.bringToFront**，
         // 后台标签的鼠标原语实测可送达；只有窗口最小化时才临时前置（并交焦点恢复租约）。
         let prevActiveId = null;
@@ -2223,18 +2260,18 @@ async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 8
             const heldButton = (held && (mouseLastPos.get(tab.id) || {}).button) || button;
             const heldMask = held ? mouseButtonMask(heldButton) : 0;
             if (held) mouseRememberPos(tab.id, px, py, heldButton);
-            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, button: 'none', buttons: heldMask, clickCount: 0 });
+            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, button: 'none', buttons: heldMask, clickCount: 0, ...ptrModField });
             return finish({ success: true, action, x: px, y: py, buttons: heldMask, pressedState: held ? 'held' : 'released', ...relField });
         }
         if (action === 'down') {
             mousePressedTabs.add(tab.id);
             mouseRememberPos(tab.id, px, py, button);
-            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: mouseButtonMask(button), clickCount });
+            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: mouseButtonMask(button), clickCount, ...ptrModField });
             return finish({ success: true, action, x: px, y: py, pressedState: 'held', button, ...relField, note: '已按下——后续 move 会带对应按键位掩码（左 1 / 右 2 / 中 4）。中断/忘记 up 时：直接 mouse_control({action:"up"})（可省略 x/y，按最后位置释放）；超过 60s 未续也会在下次鼠标操作前自动释放' });
         }
         if (action === 'up') {
             const wasPressed = mousePressedTabs.has(tab.id) || !!autoReleased;
-            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button, buttons: 0, clickCount });
+            await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button, buttons: 0, clickCount, ...ptrModField });
             mousePressedTabs.delete(tab.id);
             mouseLastPos.delete(tab.id);
             return finish({ success: true, action, x: px, y: py, wasPressed, ...relField, ...(wasPressed ? {} : { note: '此前没有按下记录（可能已自动释放/已 up）——仍发送了释放事件' }) });
@@ -2259,21 +2296,21 @@ async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 8
                 pressed = true;
                 mousePressedTabs.add(tab.id);
                 mouseRememberPos(tab.id, px, py, button);
-                await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: mouseButtonMask(button), clickCount: 1 });
+                await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button, buttons: mouseButtonMask(button), clickCount: 1, ...ptrModField });
                 for (const p of path) {
                     // V4.9.49：与 real_drag 同策略——后台标签上单条 mouseMoved 回包可能被拖到 ~500ms，
                     // 给 ack 25ms 上限（CDP 命令仍按序处理；明确 reject 时 Promise.race 立刻 reject 走兜底释放）
                     await Promise.race([
-                        cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 }),
+                        cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0, ...ptrModField }),
                         new Promise(r => setTimeout(r, 25))
                     ]);
                     if (Date.now() > hardDeadline) { truncated = true; break; }
                     if (stepDelay > 0) await new Promise(r => setTimeout(r, Math.max(1, Math.round(stepDelay * (0.7 + Math.random() * 0.6)))));
                 }
                 if (truncated) {
-                    await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0 });
+                    await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: lastPt.x, y: lastPt.y, button: 'none', buttons: mouseButtonMask(button), clickCount: 0, ...ptrModField });
                 }
-                await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastPt.x, y: lastPt.y, button, buttons: 0, clickCount: 1 });
+                await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastPt.x, y: lastPt.y, button, buttons: 0, clickCount: 1, ...ptrModField });
                 pressed = false;
                 mousePressedTabs.delete(tab.id);
                 mouseLastPos.delete(tab.id);
@@ -2285,7 +2322,7 @@ async function mouseControl({ action, x, y, toX, toY, steps = 24, durationMs = 8
                     ...relField
                 });
             } catch (e) {
-                if (pressed) { try { await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button, buttons: 0, clickCount: 1 }); } catch (e2) { /* 忽略 */ } }
+                if (pressed) { try { await cdpSend(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button, buttons: 0, clickCount: 1, ...ptrModField }); } catch (e2) { /* 忽略 */ } }
                 mousePressedTabs.delete(tab.id);
                 mouseLastPos.delete(tab.id);
                 throw e;
@@ -3394,19 +3431,23 @@ async function takeScreenshot({ fullPage = false, selector, tabId, hostname } = 
 }
 
 // 点击元素
-async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, strict = false }) {
+async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname, strict = false, wait = 1500, modifiers }) {
     if (!ref && !selector && (x === undefined || y === undefined)) {
         // M5 修复：缺参时旧实现静默点击 (0,0)（页面左上角元素）——真实副作用风险
         throw new Error('必须提供 ref、selector 或完整 x/y 坐标（三者缺一会误点页面左上角）');
     }
     const tab = await requireTab({ tabId, hostname });
+    // V4.9.51d（调研 P0）：selector 路径先等元素出现（present 即可，不要求可见）；ref/坐标路径不等待。
+    if (!ref && selector && wait > 0 && !String(selector).startsWith('text=')) {
+        try { await waitForSelector({ selector, timeout: wait, visible: false, tabId: tab.id, hostname }); } catch (e) { /* 交给原定位路径给精确错误 */ }
+    }
 
     // ref 路径（2026-10-13）：a11y 快照引用 → 合成事件直达元素（不受遮挡影响）
     if (ref) {
         const { result, verify } = await withActionProbe(tab.id, () => withDebugger(tab.id, async () => {
             const { objectId } = await resolveAxRef(tab.id, ref);
             // pickText / DOM 探测逻辑与 clickElement 的 selector 注入**保持同步（修改需两处一起）**
-            const fnSrc = `async function () {
+            const fnSrc = `async function (modFlags) {
                 const element = this;
                 if (!element || element.nodeType !== 1) return JSON.stringify({ error: 'ref 指向的不是元素节点（请对父元素快照取 ref）' });
                 if (element.disabled === true || element.getAttribute('aria-disabled') === 'true') return JSON.stringify({ error: '元素处于禁用状态（disabled）——点击不会生效' });
@@ -3490,7 +3531,7 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
                     try { const h = deepElementFromPoint(ownDoc, cx, cy); if (!(h && composedContains(element, h))) oc = h ? { tag: h.tagName, id: h.id || '', text: String(h.textContent || '').trim().slice(0, 60) } : null; } catch (e) { /* 忽略 */ }
                     if (hidden || oc) return JSON.stringify({ error: 'strict 模式已阻止合成点击：' + (hidden ? '元素不可见或尺寸为 0' : '元素中心被遮挡') + (oc ? '（命中处是 <' + oc.tag + (oc.id ? '#' + oc.id : '') + '>' + (oc.text ? ' text:"' + oc.text + '"' : '') + '）' : '') + '——未派发任何点击事件', strictBlocked: true, element: { tag: element.tagName, id: element.id || '', text: pickText(element) }, ...(oc ? { occludedBy: oc } : {}) });
                 }
-                const base = { bubbles: true, cancelable: true, composed: true, view: ownWin, clientX: cx, clientY: cy, button: 0 };
+                const base = { bubbles: true, cancelable: true, composed: true, view: ownWin, clientX: cx, clientY: cy, button: 0, ...(modFlags || {}) };
                 const ME = ownWin.MouseEvent || window.MouseEvent;
                 const PE = ownWin.PointerEvent || window.PointerEvent;
                 let hasPointer = false;
@@ -3532,7 +3573,7 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
             }`;
             let probe;
             try {
-                probe = await cdpSend(tab.id, 'Runtime.callFunctionOn', { objectId, functionDeclaration: fnSrc, awaitPromise: true, returnByValue: true });
+                probe = await cdpSend(tab.id, 'Runtime.callFunctionOn', { objectId, functionDeclaration: fnSrc, arguments: [{ value: pointerModifierFlags(modifiers) }], awaitPromise: true, returnByValue: true });
             } finally {
                 // 远程对象用完即释放（防 objectId 泄漏）——释放失败无碍
                 try { await cdpSend(tab.id, 'Runtime.releaseObject', { objectId }); } catch (e) { /* 忽略 */ }
@@ -3574,7 +3615,7 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
             // ⑤ domMutations（调研落地）：点击是否引发 DOM 变化——观察者先于点击装上（捕捉同步变化），
             //    点击后 150ms 收集；注入函数相应改 async（快慢路径都支持）
             // ⑥ pickText 取值链增强（审计 L2：select 拼全部 option / checkbox 恒 "on" / 图标按钮为空）
-            func: async (__tok, sel, coordX, coordY, isDouble, nth, strictFlag) => {
+            func: async (__tok, sel, coordX, coordY, isDouble, nth, strictFlag, modFlags) => {
                 // S3 双执行守卫（bug-hunt 2026-10-13）
                 if (window[__tok]) return { __adbDupSkipped: true };
                 try { window[__tok] = 1; } catch (e) { /* window 冻结：fail-open 放行 */ }
@@ -3745,7 +3786,7 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
                     try { const h = deepElementFromPoint(ownDoc, cx, cy); if (!(h && composedContains(element, h))) oc = h ? { tag: h.tagName, id: h.id || '', text: String(h.textContent || '').trim().slice(0, 60) } : null; } catch (e) { /* 忽略 */ }
                     if (hidden || oc) return { error: 'strict 模式已阻止合成点击：' + (hidden ? '元素不可见或尺寸为 0' : '元素中心被遮挡') + (oc ? '（命中处是 <' + oc.tag + (oc.id ? '#' + oc.id : '') + '>' + (oc.text ? ' text:"' + oc.text + '"' : '') + '）' : '') + '——未派发任何点击事件', strictBlocked: true, element: { tag: element.tagName, id: element.id || '', text: (element.getAttribute('aria-label') || element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80) }, ...(oc ? { occludedBy: oc } : {}) };
                 }
-                const base = { bubbles: true, cancelable: true, composed: true, view: ownWin, clientX: cx, clientY: cy, button: 0 };
+                const base = { bubbles: true, cancelable: true, composed: true, view: ownWin, clientX: cx, clientY: cy, button: 0, ...(modFlags || {}) };
                 // V4.9.51e（CDP 层审计实测）：事件构造器必须取**元素所在 window** 的——原先用顶层 window 的
                 // MouseEvent/PointerEvent，iframe 内处理器 e instanceof MouseEvent 为 false（跨 realm）。
                 const ME = ownWin.MouseEvent || window.MouseEvent;
@@ -3800,7 +3841,7 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
                 }
                 return out;
             },
-            args: [dupTok, selector || '', x ?? 0, y ?? 0, dblClick === true, index || 0, strict === true],
+            args: [dupTok, selector || '', x ?? 0, y ?? 0, dblClick === true, index || 0, strict === true, pointerModifierFlags(modifiers)],
             world: 'MAIN'
         }), { dialogPolicy: onDialog, dialogPromptText, observe, observeWindowMs: observeTimeout }).then(({ result: results, verify }) => {
             const r = results && results[0] ? results[0].result : undefined;
@@ -3846,8 +3887,12 @@ async function clickElement({ selector, x, y, ref, dblClick = false, index = 0, 
 }
 
 // 填充输入框（V4.9.50 增强：ref 支持 / 同源 iframe / checkbox·radio / 回读校验 warning）
-async function fillInput({ selector, value, clear = true, ref, observe, observeTimeout, tabId, hostname }) {
+async function fillInput({ selector, value, clear = true, ref, wait = 1500, observe, observeTimeout, tabId, hostname }) {
     const tab = await requireTab({ tabId, hostname });
+    // V4.9.51d（调研 P0）：selector 路径先等元素出现（present 即可，不要求可见）；ref/坐标路径不等待。
+    if (!ref && selector && wait > 0) {
+        try { await waitForSelector({ selector, timeout: wait, visible: false, tabId: tab.id, hostname }); } catch (e) { /* 交给原定位路径给精确错误 */ }
+    }
     // V4.9.50（借鉴 playwright/agent-browser 的 ref 交互）：ref 模式先 trusted 点击聚焦，
     // 页面侧用"深层 activeElement"找输入框（自动兼容同源 iframe 内元素）。
     let focusClick = null;
@@ -4463,7 +4508,7 @@ const SELECT_OPTION_CORE = `
     });
 `;
 
-async function selectOption({ selector, ref, value, label, values, labels, observe, observeTimeout, tabId, hostname }) {
+async function selectOption({ selector, ref, value, label, values, labels, wait = 1500, observe, observeTimeout, tabId, hostname }) {
     if (!selector && !ref) throw new Error('必须提供 selector 或 ref');
     const hasMulti = Array.isArray(values) || Array.isArray(labels);
     if (!hasMulti && value === undefined && label === undefined) throw new Error('必须提供 value / label，或多选 values[] / labels[]（按选项值或显示文本选择）');
@@ -4472,6 +4517,10 @@ async function selectOption({ selector, ref, value, label, values, labels, obser
     if (values !== undefined && !Array.isArray(values)) throw new Error('values 必须是字符串数组');
     if (labels !== undefined && !Array.isArray(labels)) throw new Error('labels 必须是字符串数组');
     const tab = await requireTab({ tabId, hostname });
+    // V4.9.51d（调研 P0）：selector 路径先等元素出现（present 即可，不要求可见）；ref/坐标路径不等待。
+    if (!ref && selector && wait > 0) {
+        try { await waitForSelector({ selector, timeout: wait, visible: false, tabId: tab.id, hostname }); } catch (e) { /* 交给原定位路径给精确错误 */ }
+    }
     const spec = { value, label, ...(hasMulti ? { values: Array.isArray(values) ? values : undefined, labels: Array.isArray(labels) ? labels : undefined } : {}) };
     const run = async () => {
         const parsed = await withDebugger(tab.id, async () => {

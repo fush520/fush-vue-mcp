@@ -20,7 +20,7 @@ function resolveUserPath(p: string): string {
 // 2. 获取当前页面信息
 server.tool(
   "get_page_info",
-  "获取浏览器页面的基本信息（URL、标题、域名等）。默认活动标签页；可传 tab_id/hostname 指定目标。V4.9.51 起返回 windowId / windowFocused（active 按窗口，只有 windowFocused=true 的窗口里 active 才是可见标签，与 tab_manage 同口径）。**排障**时可加 debug=true 附带 webRequestDiag（采集计数/类型分布/最后 URL）",
+  "获取浏览器页面的基本信息（URL、标题、域名等）。默认活动标签页；可传 tab_id/hostname 指定目标。V4.9.51 起返回 windowId / windowFocused（active 按窗口，只有 windowFocused=true 的窗口里 active 才是可见标签，与 tab_manage 同口径）；V4.9.51d 起返回 status（loading/complete）与 pendingUrl（若有）。**排障**时可加 debug=true 附带 webRequestDiag（采集计数/类型分布/最后 URL）",
   {
     tab_id: z.number().int().optional().describe("目标标签页 ID（省略则用活动标签页）"),
     hostname: z.string().optional().describe("按域名定位目标标签页（如 example.com）"),
@@ -84,18 +84,22 @@ server.tool(
 // 只做「等待 + 如实上报」，不做任何判定——请求是否可疑、能不能打，留给调用方。
 server.tool(
   "wait_for_response",
-  "阻塞等待目标 URL 的请求出现（默认最长 10s），返回它的状态码/耗时/completed。**用途**：渗透里最高频的组合是「点按钮/提交表单 → 等目标接口 → 抓包判定」，此前只能 sleep 再 get_network_requests，等短了漏、等长了慢。本工具以**调用时刻为基线**，不会把历史请求当成本次新发生的；URL 支持 OR 多关键字（| , 空格）。命中即返回（是否等它完成由你看 completed 字段决定）；超时明确返回 `matched:false` + 最近抓到的 URL 清单，**不会假装成功**。",
+  "阻塞等待目标 URL 的请求出现（默认最长 10s），返回状态码/耗时/completed。**用途**：「点按钮/提交表单 → 等接口 → 抓包判定」。默认回看 **3s**（覆盖“点击后过 1–3 秒才来等”的常见间隔；返回 sinceUsed/matchedBeforeCall；显式 since_ms 优先，lookback_ms:0 关闭）。URL 支持 OR 多关键字（| , 空格）。命中即返回；`wait_completed:true` 会等它到 completed:true（受 timeout_ms 上限）；超时明确返回 matched:false + 最近抓到的 URL，**不会假装成功**。",
   {
     url_keyword: z.string().describe("URL 需包含的关键字；OR 多关键字：用 | , 或空格分隔（如 '/api/login'、'login|token'）"),
     timeout_ms: z.number().int().min(500).max(120000).optional().describe("最长等待毫秒（默认 10000）"),
     poll_ms: z.number().int().min(100).max(5000).optional().describe("轮询间隔毫秒（默认 250）"),
-    since_ms: z.number().int().optional().describe("只接受 timestamp >= 该值的记录；省略则用本次调用时刻（防止把历史请求误判为新请求）"),
+    since_ms: z.number().int().optional().describe("只接受 timestamp >= 该值的记录；显式给出时优先于 lookback_ms"),
+    lookback_ms: z.number().int().min(0).max(60000).optional().describe("省略 since_ms 时回看调用前多少毫秒的请求（默认 3000，覆盖“点击后过几秒才来等”；0=只用调用时刻基线）"),
+    wait_completed: z.boolean().optional().describe("true=命中未完成的请求后继续等它 completed:true（到 timeout_ms 为止；到点仍返回 matched:true + completed:false + timedOutOnCompleted）"),
     tab_id: z.number().int().optional().describe("目标标签页 ID（省略则用活动标签页）"),
     hostname: z.string().optional().describe("目标 hostname（在该域名的标签页上执行）")
   },
-  async ({ url_keyword, timeout_ms = 10000, poll_ms = 250, since_ms, tab_id: tabId, hostname }) => {
+  async ({ url_keyword, timeout_ms = 10000, poll_ms = 250, since_ms, lookback_ms = 3000, wait_completed = false, tab_id: tabId, hostname }) => {
     const startedAt = Date.now();
-    const since = typeof since_ms === "number" ? since_ms : startedAt;
+    // V4.9.51d（2026-12-18 调研 P0）：默认回看 3s——覆盖「点击→过 1~3 秒才调 wait」的常见间隔；
+    // 显式 since_ms 优先；lookback_ms:0 回到严格“调用时刻”基线。返回 matchedBeforeCall 标识。
+    const since = typeof since_ms === "number" ? since_ms : (startedAt - Math.max(0, lookback_ms));
     const deadline = startedAt + timeout_ms;
     const kws = String(url_keyword || "").split(/[|,\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
     if (kws.length === 0) {
@@ -104,50 +108,126 @@ server.tool(
     let polls = 0;
     let lastErr = "";
     let recentUrls: string[] = [];
+    let pendingId = "";
+    let lastPending: any = null;
+    const tsOf = (r: any) => (r && typeof r.timestamp === "number") ? r.timestamp : 0;
+    const isMatch = (r: any) => {
+      if (!r) return false;
+      const u = String(r.url || "").toLowerCase();
+      if (!kws.some(k => u.includes(k))) return false;
+      return tsOf(r) >= since;
+    };
+    // 同 requestId 可能有多条（重定向每跳一条）→ 取**最后**一跳，避免拿早期 3xx 跳当结果
+    const lastForId = (reqs: any[], id: string) => {
+      let found: any = null;
+      for (const r of reqs) { if (r && String(r.requestId || "") === id) found = r; }
+      return found;
+    };
+    const firstPostMatch = (reqs: any[]) => {
+      for (const r of reqs) { if (isMatch(r) && tsOf(r) >= startedAt) return r; }
+      return null;
+    };
     for (;;) {
       polls++;
       try {
-        // 单次查询限 8s：避免一次慢查询把整个 deadline 吃掉
-        const list: any = await sendToBrowserRetry("GET_NETWORK_REQUESTS", { limit: 80, tabId, hostname }, 8000, 0);
+        // 单次查询限 8s：避免一次慢查询把整个 deadline 吃掉；limit 200 防忙页把目标滑出窗口
+        const list: any = await sendToBrowserRetry("GET_NETWORK_REQUESTS", { limit: 200, tabId, hostname }, 8000, 0);
         const reqs: any[] = Array.isArray(list) ? list : (Array.isArray(list?.requests) ? list.requests : []);
-        // 超时时要能说"这段时间抓到了什么"，否则调用方无法定位是关键字错还是请求没发
         recentUrls = reqs.slice(-10).map((r: any) => String(r?.url || "").slice(0, 110)).filter(Boolean);
-        const hit = reqs.find((r: any) => {
-          if (!r) return false;
-          const u = String(r.url || "").toLowerCase();
-          if (!kws.some(k => u.includes(k))) return false;
-          const ts = typeof r.timestamp === "number" ? r.timestamp : 0;
-          return ts >= since;
-        });
+        let hit: any = null;
+        if (pendingId) {
+          // ZFIX P1：若锁住的是**调用前**的在飞旧请求，之后出现了调用后的新匹配 → 切换到新请求（不锁死旧请求）
+          const postNow = firstPostMatch(reqs);
+          const pendingTs = tsOf(lastPending);
+          if (postNow && pendingTs < startedAt && String(postNow.requestId || "") !== pendingId) {
+            const nid = String(postNow.requestId || "");
+            if (nid) {
+              pendingId = nid;
+              hit = lastForId(reqs, nid) || postNow;
+              lastPending = hit;
+            }
+          }
+          if (!hit) {
+            // wait_completed：盯住同一个 requestId 的最后一条记录直到 completed:true
+            hit = lastForId(reqs, pendingId) || lastPending;
+            if (hit) lastPending = hit;
+          }
+        } else {
+          const matches = reqs.filter(isMatch);
+          if (matches.length) {
+            // 有调用后的匹配：取最早调用后请求的最后一跳；否则回看窗口内取最近匹配的最后一跳
+            const post = matches.filter((r: any) => tsOf(r) >= startedAt);
+            const base = post.length ? post[0] : matches[matches.length - 1];
+            const rid = base ? String(base.requestId || "") : "";
+            hit = (rid && lastForId(reqs, rid)) || base || null;
+          }
+        }
         if (hit) {
+          if (wait_completed && hit.completed !== true && hit.requestId) {
+            pendingId = String(hit.requestId);
+            lastPending = hit;
+            // 继续轮询等 completed:true（timeout_ms 到点会返回 matched:true + completed:false + timedOutOnCompleted）
+          } else {
+            const matchedBeforeCall = tsOf(hit) < startedAt;
+            return {
+              content: [{
+                type: "text",
+                text: JSON.stringify({
+                  matched: true,
+                  waitedMs: Date.now() - startedAt,
+                  polls,
+                  sinceUsed: since,
+                  lookbackMs: since_ms === undefined ? lookback_ms : undefined,
+                  matchedBeforeCall,
+                  waitCompleted: !!wait_completed,
+                  request: {
+                    url: hit.url,
+                    method: hit.method,
+                    statusCode: hit.statusCode,
+                    completed: hit.completed === true,
+                    timestamp: hit.timestamp,
+                    type: hit.type,
+                    requestId: hit.requestId,
+                    ...(hit.duration !== undefined ? { duration: hit.duration } : {}),
+                    ...(hit.headersOmitted ? { headersOmitted: true } : {})
+                  },
+                  next: hit.completed !== true
+                    ? `该请求**尚未完成**（completed:false）——带 wait_completed:true 继续等它到完成，或带 since_ms: ${hit.timestamp} 再调一次；不要重复点击。也可用 get_network_request_detail(request_id) 取当前可见的头`
+                    : "用 get_network_request_detail(request_id) 取完整请求头/响应头与 body；要直接重放用 get_network_requests_burp",
+                  ...(matchedBeforeCall ? { note: "命中是 lookback 回看的调用前请求（matchedBeforeCall:true）——确认它属于本次动作；否则传 since_ms 或 lookback_ms:0" } : {})
+                }, null, 1)
+              }]
+            };
+          }
+        }      } catch (e: any) {
+        lastErr = String((e && e.message) || e);
+      }
+      if (Date.now() >= deadline) {
+        if (pendingId && lastPending) {
+          // wait_completed 到点仍未完成：已命中，但如实说还没完成（不伪装成匹配失败）
           return {
             content: [{
               type: "text",
               text: JSON.stringify({
                 matched: true,
+                completed: false,
+                timedOutOnCompleted: true,
                 waitedMs: Date.now() - startedAt,
                 polls,
+                sinceUsed: since,
+                waitCompleted: true,
+                matchedBeforeCall: tsOf(lastPending) < startedAt,
+                lookbackMs: since_ms === undefined ? lookback_ms : undefined,
                 request: {
-                  url: hit.url,
-                  method: hit.method,
-                  statusCode: hit.statusCode,
-                  completed: hit.completed,
-                  timestamp: hit.timestamp,
-                  type: hit.type,
-                  requestId: hit.requestId,
-                  ...(hit.headersOmitted ? { headersOmitted: true } : {})
+                  url: lastPending.url, method: lastPending.method, statusCode: lastPending.statusCode,
+                  completed: false, timestamp: lastPending.timestamp, type: lastPending.type,
+                  requestId: lastPending.requestId
                 },
-                next: hit.completed === false
-                  ? "该请求**尚未完成**（completed:false）——可稍后再调一次本工具，或用 get_network_request_detail 取当前可见的头"
-                  : "用 get_network_request_detail(request_id) 取完整请求头/响应头与 body；要直接重放用 get_network_requests_burp"
+                next: `已匹配请求但仍未完成（completed:false）——可带 wait_completed:true 再等一次（since_ms: ${lastPending.timestamp}），或用 get_network_request_detail(request_id) 看当前状态`
               }, null, 1)
             }]
           };
         }
-      } catch (e: any) {
-        lastErr = String((e && e.message) || e);
-      }
-      if (Date.now() >= deadline) {
         return {
           content: [{
             type: "text",
@@ -158,6 +238,8 @@ server.tool(
               polls,
               urlKeyword: url_keyword,
               sinceMs: since,
+              sinceUsed: since,
+              lookbackMs: since_ms === undefined ? lookback_ms : undefined,
               ...(lastErr ? { lastError: lastErr } : {}),
               recentUrls,
               note: `等待 ${timeout_ms}ms 未出现 URL 含「${url_keyword}」的请求。**这不等于请求没发出**，常见三种原因：`
@@ -411,6 +493,7 @@ server.tool(
     y: z.number().optional().describe("视口坐标 y"),
     index: z.number().int().min(0).optional().describe("选择器命中多个时取第几个（默认 0）"),
     dblClick: z.boolean().optional().describe("是否双击"),
+    modifiers: z.array(z.enum(["Control", "Ctrl", "Shift", "Alt", "Meta", "Command"])).optional().describe("（V4.9.51d）修饰键：Control/Ctrl、Shift、Alt、Meta/Command —— Ctrl+click 开新标签、Shift+click 选区间、Shift/Ctrl+drag 等；real_click/real_drag/mouse_control 走 CDP modifiers；click_element 为合成事件（仅 ctrlKey 等生效，不触发浏览器默认行为）"),
     on_dialog: z.enum(["accept", "dismiss"]).optional().describe("点击触发 JS 对话框（alert/confirm）时的**会话内**处理策略：accept=确认 / dismiss=取消；省略=仅报告不处理（会话结束后浏览器按取消处置）。对话框只与弹框时的会话关联——事后用 handle_dialog 接管不了（2026-10-13 实测），必须在动作会话内处理；防调试 alert 场景建议 accept"),
     dialog_prompt_text: z.string().optional().describe("（V4.9.51c）on_dialog=accept 且弹窗是 prompt 时填入的文本；省略=保留页面默认值（prompt 的 defaultPrompt），传空串=清空后确认"),
     observe: z.union([z.boolean(), z.enum(["compact", "full"])]).optional().describe("（V4.9.50）动作后观察：true/'compact'=等 DOM 静默（≤900ms，有变化静默 200ms 即返回）后返回 observed（textDelta 可见文本增删、requests 新请求、pageErrors 未捕获异常、consoleErrors（console_log 已开捕获时）、url/title/settled）；'full' 额外带 fullText 全文。默认关闭，避免 token 噪声"),
@@ -418,10 +501,10 @@ server.tool(
     wait: z.number().min(0).optional().describe("等待元素出现超时毫秒（默认 3000；传 0 或负数会回落为 1000ms 而非\"不等待\"）"),
     strict: z.boolean().optional().describe("（V4.9.51）fail-closed 严格模式：目标隐藏/在视口外/九个候选点全被遮挡时**不派发点击**，返回 isError + strictBlocked（默认 false：保持原行为，点击可能落在遮挡层上）")
   },
-  async ({ ref, selector, x, y, index = 0, dblClick = false, on_dialog: onDialog, dialog_prompt_text: dialogPromptText, observe, observe_timeout: observeTimeout, wait = 3000, strict = false, tab_id: tabId, hostname }) => {
+  async ({ ref, selector, x, y, index = 0, dblClick = false, on_dialog: onDialog, dialog_prompt_text: dialogPromptText, observe, observe_timeout: observeTimeout, wait = 3000, strict = false, modifiers, tab_id: tabId, hostname }) => {
     try {
       // ref 路径额外开销（attach + Page.enable + 250ms 收尾窗 + getFrameTree ×2 + resolveNode + callFunctionOn）——第四批审计 L2
-      const result = await sendToBrowser("REAL_CLICK", { ref, selector, x, y, index, dblClick, onDialog, dialogPromptText, observe, observeTimeout, wait, strict, tabId, hostname }, 15000 + (wait || 3000) + (ref ? 2000 : 0) + (observe ? 3000 : 0));
+      const result = await sendToBrowser("REAL_CLICK", { ref, selector, x, y, index, dblClick, modifiers, onDialog, dialogPromptText, observe, observeTimeout, wait, strict, tabId, hostname }, 15000 + (wait || 3000) + (ref ? 2000 : 0) + (observe ? 3000 : 0));
       // V4.9.51：strict=true 被拦截时 client 返回 success:false + strictBlocked（未派发事件）——置 isError 防误读
       const strictBlocked = !!(result && result.strictBlocked);
       return {
@@ -531,6 +614,7 @@ server.tool(
     easing: z.enum(["human", "linear", "easeOut"]).optional().describe("速度曲线（默认 human=慢起-加速-减速停；linear 仅在目标站点不校验轨迹时用）"),
     jitter: z.number().min(0).max(20).optional().describe("轨迹抖动像素（默认 1.5，0=无抖动；拟人关键参数，但仍要逐点衰减）"),
     button: z.enum(["left", "right", "middle"]).optional().describe("鼠标键（默认 left）"),
+    modifiers: z.array(z.enum(["Control", "Ctrl", "Shift", "Alt", "Meta", "Command"])).optional().describe("（V4.9.51d）修饰键：Control/Ctrl、Shift、Alt、Meta/Command —— Ctrl+click 开新标签、Shift+click 选区间、Shift/Ctrl+drag 等；real_click/real_drag/mouse_control 走 CDP modifiers；click_element 为合成事件（仅 ctrlKey 等生效，不触发浏览器默认行为）"),
     wait: z.number().min(0).optional().describe("等待起点元素出现超时毫秒（默认 3000）"),
     index: z.number().int().min(0).optional().describe("起点选择器命中多个时取第几个（默认 0）"),
     hold_before_release_ms: z.number().min(0).max(5000).optional().describe("到达终点后停留多久再松手（默认 0；部分滑块需要停留才能判定）"),
@@ -539,13 +623,13 @@ server.tool(
     observe: z.union([z.boolean(), z.enum(["compact", "full"])]).optional().describe("（V4.9.50）动作后观察（同 real_click.observe）"),
     observe_timeout: z.number().int().min(300).max(5000).optional().describe("（V4.9.51）observe 观察窗毫秒数（默认 900；300–5000；仅 observe 开启时生效）——设更长可捕捉 >900ms 的延迟导航/异步渲染，代价是最多多等该时长"),
   },
-  async ({ selector, x, y, to_selector: toSelector, to_x: toX, to_y: toY, dx, dy, steps = 24, duration_ms: durationMs = 800, easing = "human", jitter = 1.5, button = "left", wait = 3000, index = 0, hold_before_release_ms: holdBeforeReleaseMs = 0, on_dialog: onDialog, dialog_prompt_text: dialogPromptText, observe, observe_timeout: observeTimeout, tab_id: tabId, hostname }) => {
+  async ({ selector, x, y, to_selector: toSelector, to_x: toX, to_y: toY, dx, dy, steps = 24, duration_ms: durationMs = 800, easing = "human", jitter = 1.5, button = "left", modifiers, wait = 3000, index = 0, hold_before_release_ms: holdBeforeReleaseMs = 0, on_dialog: onDialog, dialog_prompt_text: dialogPromptText, observe, observe_timeout: observeTimeout, tab_id: tabId, hostname }) => {
     try {
       // V4.9.39 实测：被节流的标签会让每步 setTimeout 被拉长（600ms 轨迹跑成 23s）——
       // 客户端有"硬期限跳终点"保护，服务端超时也必须覆盖该期限，否则会先超时、
       // 让 AI 拿到"超时≠未发生"却看不到截断警告。
       const dragTimeout = 30000 + (wait || 3000) + Math.max(5000, (durationMs || 800) * 3 + 3000) + steps * 20;
-      const result = await sendToBrowser("REAL_DRAG", { selector, x, y, toSelector, toX, toY, dx, dy, steps, durationMs, easing, jitter, button, wait, index, holdBeforeReleaseMs, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname }, dragTimeout + (observe ? 3000 : 0));
+      const result = await sendToBrowser("REAL_DRAG", { selector, x, y, toSelector, toX, toY, dx, dy, steps, durationMs, easing, jitter, button, modifiers, wait, index, holdBeforeReleaseMs, onDialog, dialogPromptText, observe, observeTimeout, tabId, hostname }, dragTimeout + (observe ? 3000 : 0));
       return { content: [{ type: "text", text: JSON.stringify(result, null, 1) }] };
     } catch (error: any) {
       return { content: [{ type: "text", text: `真实拖拽失败: ${error.message}` }], isError: true };
@@ -569,11 +653,12 @@ server.tool(
     easing: z.enum(["human", "linear", "easeOut"]).optional().describe("drag 的速度曲线（默认 human）"),
     jitter: z.number().min(0).max(20).optional().describe("drag 的轨迹抖动像素（默认 1.5）"),
     button: z.enum(["left", "right", "middle"]).optional().describe("鼠标键（默认 left）"),
+    modifiers: z.array(z.enum(["Control", "Ctrl", "Shift", "Alt", "Meta", "Command"])).optional().describe("（V4.9.51d）修饰键：Control/Ctrl、Shift、Alt、Meta/Command —— Ctrl+click 开新标签、Shift+click 选区间、Shift/Ctrl+drag 等；real_click/real_drag/mouse_control 走 CDP modifiers；click_element 为合成事件（仅 ctrlKey 等生效，不触发浏览器默认行为）"),
     click_count: z.number().int().min(1).max(3).optional().describe("按下/松开时的 clickCount（默认 1；双击拖拽场景可传 2）")
   },
-  async ({ action, x, y, to_x: toX, to_y: toY, steps = 24, duration_ms: durationMs = 800, easing = "human", jitter = 1.5, button = "left", click_count: clickCount = 1, tab_id: tabId, hostname }) => {
+  async ({ action, x, y, to_x: toX, to_y: toY, steps = 24, duration_ms: durationMs = 800, easing = "human", jitter = 1.5, button = "left", click_count: clickCount = 1, modifiers, tab_id: tabId, hostname }) => {
     try {
-      const result = await sendToBrowser("MOUSE_CONTROL", { action, x, y, toX, toY, steps, durationMs, easing, jitter, button, clickCount, tabId, hostname }, 20000 + (durationMs || 800) + steps * 20);
+      const result = await sendToBrowser("MOUSE_CONTROL", { action, x, y, toX, toY, steps, durationMs, easing, jitter, button, clickCount, modifiers, tabId, hostname }, 20000 + (durationMs || 800) + steps * 20);
       return { content: [{ type: "text", text: JSON.stringify(result, null, 1) }] };
     } catch (error: any) {
       return { content: [{ type: "text", text: `鼠标原语失败: ${error.message}` }], isError: true };
@@ -583,14 +668,15 @@ server.tool(
 // 91. 新建标签页（多标签并行测试 / 需要干净页面时）
 server.tool(
   "new_tab",
-  "新建标签页并可选打开 URL（默认后台打开 active=false，**不抢用户焦点**）。用途：多标签并行测试、拖拽/滑块类验证需要干净页面、避免改动用户正在用的标签。【证据边界】返回 tabId 供后续工具显式指定；页面加载是异步的——紧接着操作前先 get_page_info 或 wait_for_selector 确认已就绪",
+  "新建标签页并可选打开 URL（默认后台打开 active=false，**不抢用户焦点**）。用途：多标签并行测试、拖拽/滑块类验证需要干净页面、避免改动用户正在用的标签。【证据边界】返回 tabId 供后续工具显式指定；页面加载是异步的——紧接着操作前先 get_page_info 或 wait_for_selector 确认已就绪。V4.9.51d：可传 wait 等加载完成（返回 status/loaded/stillLoading/waitedMs）；不传仍异步返回",
   {
     url: z.string().describe("要打开的 URL（http(s):// 或 file://；**必填**——V4.9.40 起 about:blank 被拒绝：它不会被页面工具接管且无法自动关闭）"),
-    active: z.boolean().optional().describe("是否前台激活（默认 false=后台开，不抢焦点）")
+    active: z.boolean().optional().describe("是否前台激活（默认 false=后台开，不抢焦点）"),
+    wait: z.number().int().min(0).max(60000).optional().describe("（V4.9.51d）创建后等待页面加载完成的最长毫秒（默认 0=立即返回、保持旧异步行为；推荐 5000–10000；返回 loaded/stillLoading/status/waitedMs）")
   },
-  async ({ url, active = false }) => {
+  async ({ url, active = false, wait = 0 }) => {
     try {
-      const result = await sendToBrowser("NEW_TAB", { url, active }, 15000);
+      const result = await sendToBrowser("NEW_TAB", { url, active, wait }, 15000 + (wait || 0));
       return { content: [{ type: "text", text: JSON.stringify(result, null, 1) }] };
     } catch (error: any) {
       return { content: [{ type: "text", text: `新建标签失败: ${error.message}` }], isError: true };
@@ -785,15 +871,17 @@ server.tool(
     y: z.number().optional().describe("Y坐标"),
     index: z.number().int().min(0).optional().describe("选择器命中多个时取第几个（默认 0）"),
     dblClick: z.boolean().optional().describe("是否双击"),
+    modifiers: z.array(z.enum(["Control", "Ctrl", "Shift", "Alt", "Meta", "Command"])).optional().describe("（V4.9.51d）修饰键：Control/Ctrl、Shift、Alt、Meta/Command —— Ctrl+click 开新标签、Shift+click 选区间、Shift/Ctrl+drag 等；real_click/real_drag/mouse_control 走 CDP modifiers；click_element 为合成事件（仅 ctrlKey 等生效，不触发浏览器默认行为）"),
     on_dialog: z.enum(["accept", "dismiss"]).optional().describe("点击触发 JS 对话框（alert/confirm）时的**会话内**处理策略：accept=确认 / dismiss=取消；省略=仅报告不处理（会话结束后浏览器按取消处置）。对话框只与弹框时的会话关联——事后用 handle_dialog 接管不了（2026-10-13 实测）"),
     dialog_prompt_text: z.string().optional().describe("（V4.9.51c）on_dialog=accept 且弹窗是 prompt 时填入的文本；省略=保留页面默认值（prompt 的 defaultPrompt），传空串=清空后确认"),
     observe: z.union([z.boolean(), z.enum(["compact", "full"])]).optional().describe("（V4.9.50）动作后观察（同 real_click.observe）——返回 observed（textDelta/requests/pageErrors/url 等）"),
     observe_timeout: z.number().int().min(300).max(5000).optional().describe("（V4.9.51）observe 观察窗毫秒数（默认 900；300–5000；仅 observe 开启时生效）——设更长可捕捉 >900ms 的延迟导航/异步渲染，代价是最多多等该时长"),
-    strict: z.boolean().optional().describe("（V4.9.51）fail-closed 严格模式：元素不可见/尺寸为 0/中心被遮挡时不派发合成点击，返回 isError + strictBlocked（默认 false：合成事件直达元素，不受遮挡影响）")
+    strict: z.boolean().optional().describe("（V4.9.51）fail-closed 严格模式：元素不可见/尺寸为 0/中心被遮挡时不派发合成点击，返回 isError + strictBlocked（默认 false：合成事件直达元素，不受遮挡影响）"),
+    wait: z.number().min(0).max(15000).optional().describe("（V4.9.51d）selector 路径先等待元素出现的最长毫秒（默认 1500；0=不等待；ref/坐标模式不等待）")
   },
-  async ({ ref, selector, x, y, index = 0, dblClick = false, on_dialog: onDialog, dialog_prompt_text: dialogPromptText, observe, observe_timeout: observeTimeout, strict = false, tab_id: tabId, hostname }) => {
+  async ({ ref, selector, x, y, index = 0, dblClick = false, on_dialog: onDialog, dialog_prompt_text: dialogPromptText, observe, observe_timeout: observeTimeout, strict = false, wait = 1500, modifiers, tab_id: tabId, hostname }) => {
     try {
-      const result = await sendToBrowser("CLICK_ELEMENT", { ref, selector, x, y, index, dblClick, onDialog, dialogPromptText, observe, observeTimeout, strict, tabId, hostname }, (observe ? 25000 : 15000));
+      const result = await sendToBrowser("CLICK_ELEMENT", { ref, selector, x, y, index, dblClick, modifiers, onDialog, dialogPromptText, observe, observeTimeout, strict, wait, tabId, hostname }, (observe ? 25000 : 15000) + (wait || 0));
       // N1（2026-10-13 审计）：client 定位失败是**返回** {error} 而非抛错——此处对 AI 置 isError，
       // 否则只看 isError 标记的调用方会把"选择器没命中"当成功漏读
       const isErr = !!(result && result.error);
@@ -826,13 +914,14 @@ server.tool(
     ref: z.string().optional().describe("（V4.9.50）a11y 快照 ref（与 selector 二选一）——先 trusted 点击聚焦再填值"),
     value: z.string().describe("要填充的值"),
     clear: z.boolean().optional().describe("是否先清空（默认true）"),
+    wait: z.number().min(0).max(15000).optional().describe("（V4.9.51d）selector 路径先等待输入框出现的最长毫秒（默认 1500；0=不等待；ref 模式不等待）"),
     observe: z.union([z.boolean(), z.enum(["compact", "full"])]).optional().describe("（V4.9.50）动作后观察（同 real_click.observe）"),
     observe_timeout: z.number().int().min(300).max(5000).optional().describe("（V4.9.51）observe 观察窗毫秒数（默认 900；300–5000；仅 observe 开启时生效）——设更长可捕捉 >900ms 的延迟导航/异步渲染，代价是最多多等该时长"),
   },
-  async ({ selector, ref, value, clear = true, observe, observe_timeout: observeTimeout, tab_id: tabId, hostname }) => {
+  async ({ selector, ref, value, clear = true, wait = 1500, observe, observe_timeout: observeTimeout, tab_id: tabId, hostname }) => {
     try {
       if (!selector && !ref) throw new Error("必须提供 selector 或 ref（二选一）");
-      const result = await sendToBrowser("FILL_INPUT", { selector, ref, value, clear, observe, observeTimeout, tabId, hostname }, (observe ? 25000 : undefined));
+      const result = await sendToBrowser("FILL_INPUT", { selector, ref, value, clear, wait, observe, observeTimeout, tabId, hostname }, (observe ? 25000 : 30000) + (wait || 0));
       // V4.9.50（审计实测）：定位失败时客户端返回 {error} 而非抛错——必须置 isError，
       // 否则只看 isError 的调用方会把"没找到元素"当成功漏读（与 click_element 同款处理）。
       const isErr = !!(result && result.error);
@@ -925,13 +1014,14 @@ server.tool(
     hostname: z.string().optional().describe("目标 hostname（在该域名的标签页上执行）"),
     selector: z.string().optional().describe("CSS 选择器（与 text 二选一）"),
     text: z.string().optional().describe("等待页面 innerText 出现该文本（与 selector 二选一）"),
-    timeout: z.number().optional().describe("超时时间（毫秒），默认5000"),
+    timeout: z.number().max(15000).optional().describe("超时时间（毫秒，默认 5000，最大 15000）——超过 15000 会撞 CDP 慢路径 18s 上限（会得到误导性“CDP 代理执行超时”）；更长请循环调用或用 wait_for_response/observe"),
     visible: z.boolean().optional().describe("是否要求元素可见（仅 selector 模式；兼容旧参数，新用法推荐 state）"),
     state: z.enum(["visible", "hidden", "detached"]).optional().describe("（V4.9.50）等待状态：visible=出现且可见（text 模式=文本出现）；hidden=不可见或不存在（text 模式=文本消失；元素从未出现也算 hidden）；detached=不存在（text 模式=文本消失）")
   },
   async ({ selector, text, timeout = 5000, visible = true, state, tab_id: tabId, hostname }) => {
     try {
-      const result = await sendToBrowser("WAIT_FOR_SELECTOR", { selector, text, timeout, visible, state, tabId, hostname });
+      const waitMs = Math.min(15000, Math.max(100, Number(timeout) || 5000));
+      const result = await sendToBrowser("WAIT_FOR_SELECTOR", { selector, text, timeout: waitMs, visible, state, tabId, hostname }, waitMs + 10000);
       return {
         content: [{
           type: "text",
@@ -1011,7 +1101,7 @@ server.tool(
 // 42. 自动填充表单
 server.tool(
   "auto_fill_form",
-  "自动填充指定表单的输入框",
+  "（legacy）自动填充指定表单的输入框——仅兼容旧调用；新代码请用 fill_input / select_option（支持 ref、回读、下拉/复选）。仅支持 input/textarea；用 native setter + input/change 并逐项回读，未命中/回读不一致会如实返回 failed/notFound。",
   {
     tab_id: z.number().int().optional().describe("目标标签页 ID（省略则用活动标签页）"),
     hostname: z.string().optional().describe("目标 hostname（在该域名的标签页上执行）"),
@@ -1021,11 +1111,13 @@ server.tool(
   async ({ formIndex = 0, values, tab_id: tabId, hostname }) => {
     try {
       const result = await sendToBrowser("AUTO_FILL_FORM", { formIndex, values, tabId, hostname });
+      const isErr = !!(result && (result.error || result.success === false));
       return {
         content: [{
           type: "text",
           text: JSON.stringify(result, null, 2)
-        }]
+        }],
+        ...(isErr ? { isError: true } : {})
       };
     } catch (error: any) {
       return {
@@ -1098,22 +1190,20 @@ server.tool(
 // 16. 刷新页面
 server.tool(
   "refresh_page",
-  "刷新页面。默认活动标签页；可传 tab_id/hostname 指定目标",
+  "刷新页面。默认活动标签页；可传 tab_id/hostname 指定目标。V4.9.51d：默认等加载完成（最长 wait=10000ms）并回 loaded/stillLoading/status/waitedMs；wait=0 可立即返回",
   {
     hardRefresh: z.boolean().optional().describe("是否强制刷新（清除缓存）"),
+    wait: z.number().int().min(0).max(60000).optional().describe("（V4.9.51d）刷新后等待加载完成的最长毫秒（默认 10000；0=不等，立即返回）；loaded=false 只说明还在加载/已超时，不代表刷新失败"),
     tab_id: z.number().int().optional().describe("目标标签页 ID（省略则用活动标签页）"),
     hostname: z.string().optional().describe("按域名定位目标标签页（如 example.com）")
   },
-  async ({ hardRefresh = false, tab_id: tabId, hostname }) => {
+  async ({ hardRefresh = false, wait = 10000, tab_id: tabId, hostname }) => {
     try {
-      await sendToBrowser("REFRESH_PAGE", { hardRefresh, tabId, hostname });
+      const result = await sendToBrowser("REFRESH_PAGE", { hardRefresh, wait, tabId, hostname }, 15000 + (wait || 0));
       return {
         content: [{
           type: "text",
-          text: JSON.stringify({
-            success: true,
-            message: hardRefresh ? "页面已强制刷新" : "页面已刷新"
-          }, null, 2)
+          text: JSON.stringify(result, null, 2)
         }]
       };
     } catch (error: any) {
@@ -1632,17 +1722,18 @@ server.tool(
       label: z.string().optional().describe("按 option 的显示文本选择（与 value 二选一；精确 → 忽略大小写精确 → 包含唯一命中）"),
       values: z.array(z.string()).optional().describe("（V4.9.51c）多选：按 value 列表选择（原生 <select multiple> 或 ARIA 多选组件）——选中集合以列表为准（替换原选中集）；与 value/label 互斥"),
       labels: z.array(z.string()).optional().describe("（V4.9.51c）多选：按显示文本列表选择（原生 <select multiple> 或 ARIA 多选组件）——与 value/label 互斥"),
+      wait: z.number().min(0).max(15000).optional().describe("（V4.9.51d）selector 路径先等待下拉控件出现的最长毫秒（默认 1500；0=不等待；ref 模式不等待）"),
       observe: z.union([z.boolean(), z.enum(["compact", "full"])]).optional().describe("（V4.9.50）动作后观察（同 real_click.observe）"),
       observe_timeout: z.number().int().min(300).max(5000).optional().describe("（V4.9.51）observe 观察窗毫秒数（默认 900；300–5000；仅 observe 开启时生效）——设更长可捕捉 >900ms 的延迟导航/异步渲染，代价是最多多等该时长"),
     },
-  async ({ selector, ref, value, label, values, labels, observe, observe_timeout: observeTimeout, tab_id: tabId, hostname }) => {
+  async ({ selector, ref, value, label, values, labels, wait = 1500, observe, observe_timeout: observeTimeout, tab_id: tabId, hostname }) => {
     try {
       if (!selector && !ref) throw new Error("必须提供 selector 或 ref");
       const hasMulti = Array.isArray(values) || Array.isArray(labels);
       if (!hasMulti && value === undefined && label === undefined) throw new Error("必须提供 value / label，或多选 values[] / labels[]（按选项值或显示文本选择）");
       if (hasMulti && (value !== undefined || label !== undefined)) throw new Error("value/label 与 values[]/labels[] 不能混用（多选请只传 values 或 labels 数组）");
       if (hasMulti && ((values && !values.length) || (labels && !labels.length))) throw new Error("values[] / labels[] 不能为空数组");
-      const result = await sendToBrowser("SELECT_OPTION", { selector, ref, value, label, values, labels, observe, observeTimeout, tabId, hostname }, (observe ? 25000 : 15000));
+      const result = await sendToBrowser("SELECT_OPTION", { selector, ref, value, label, values, labels, wait, observe, observeTimeout, tabId, hostname }, (observe ? 25000 : 15000) + (wait || 0));
       // V4.9.50（审计实测）：歧义 / 无匹配 / 禁用项 / 非 select / 找不到元素等错误路径客户端返回 {error}
       // 而非抛错——必须置 isError，否则只看 isError 的调用方会把"没选上"当成功（与 click_element 一致）。
       const isErr = !!(result && result.error);

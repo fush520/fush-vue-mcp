@@ -57,7 +57,9 @@ function addNetworkRequest(request) {
 
     const entry = {
         ...request,
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        // V4.9.51d（调研 P0）：在飞请求显式 completed:false（原 undefined 会被 compact 输出省略，wait_for_response 判不出未完成）；错误分支传入 completed:true 时保留
+        completed: request.completed === true
     };
     networkRequests.push(entry);
     if (request.requestId !== undefined) {

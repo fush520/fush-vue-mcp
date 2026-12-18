@@ -6,7 +6,7 @@ description: 用 Fush Vue MCP 在真实 Edge 浏览器里做 Web 安全测试 / 
 # Fush Vue MCP 使用指南（AI Skill）
 
 > 这份 `SKILL.md` 解决两个问题：**① 工具太多时怎么按需暴露（省 token）**；**② 拿到工具后按什么顺序用、哪些字段该信/不该信**。
-> 完整工具清单以服务端 `tools/list` 为准（V4.9.51c：104 个）。
+> 完整工具清单以服务端 `tools/list` 为准（V4.9.51c：104 个）；调研与审计依据见 `docs/research-browser-mcp-2026-12.md`。
 
 ## 1. 什么时候用本 Skill
 
@@ -51,12 +51,14 @@ description: 用 Fush Vue MCP 在真实 Edge 浏览器里做 Web 安全测试 / 
    - 需要"宁可不动也不能点错"时：`strict:true`（遮挡/隐藏/视口外 → 拒绝派发，isError + `strictBlocked`）。
    - **open shadow DOM（V4.9.51c）**：snapshot 可见 shadow 内节点的 ref；`real_click/click_element/real_type/real_key/fill_input/real_hover` 的 ref 路径可用；selector/text= 已深度穿透 open shadow（`real_click`/`click_element`/`real_hover`/`real_type`/`real_key`/`fill_input`/`wait_for_selector`/`scroll_page` 可直接 `#sbtn`、`text=影子按钮` 命中；`select_option` 的 selector 未做 shadow 深度查询，shadow 内下拉请用 ref）；`wait_for_selector` 命中 shadow 时返回 `inShadow:true`。closed shadow root 仍不可见。
    - **快捷键/组合键（V4.9.51c）**：`real_key(key="a", modifiers:["Control"])` 或 `real_key(key="ctrl+a")` / `"ctrl+shift+tab"` / `"meta+k"`——CDP 可信 modifiers，Ctrl+A 全选、Ctrl+C/V/X、Ctrl+Z、Ctrl+Enter 等浏览器默认行为生效。`press_key` 是 legacy 合成事件（isTrusted=false，仅触发页面 JS 监听器，不执行全选/复制等默认行为）。
+- **指针动作修饰键（V4.9.51d）**：`real_click` / `click_element` / `real_drag` / `mouse_control` 支持 `modifiers:["Control"|"Shift"|"Alt"|"Meta"|"Command"]`——Ctrl+click 开新标签、Shift+click 选区、Shift/Ctrl+drag 等；`real_*` 走 CDP modifiers（isTrusted），`click_element` 是合成事件（仅让 ctrlKey/shiftKey/metaKey/altKey 生效，不触发浏览器默认行为）。
 4. **观察**：动作工具传 `observe:"compact"`（或 `full`）→ 返回 `observed`：
    - `textDelta`（可见文本增删）、`requests`（新请求摘要）、`pageErrors` / `consoleErrors`（含同源 iframe，带 `frame` 路径）、URL/title、`settled`/`domMutations`。
    - 持续变更时 `settled:false` 且 `waitedMs≈900`——**不要假称页面已稳定**。
    - 聚焦点击也计入观察窗：`real_type` / `real_key` / `fill_input(ref)` 的聚焦点击触发的变化/请求会出现在 `observed` 里。
    - **延迟动作**：默认窗 900ms；要捕捉 >900ms 的延迟导航/异步渲染，传 **`observe_timeout`（300–5000ms）**（7 个 observe 工具均支持；显式长窗会等满该时长，返回 `observeWindowMs`/`waitedMs`，`settled` 按"距上次 DOM 变更≥200ms"判定）。
    - 导航类验证看 `actionVerify.navigated` / `navigatedToUrl` / `sameDocumentNav`；SPA 路由也能识别。
+   - **新标签回执（V4.9.51d）**：动作打开新标签（`target=_blank` / `window.open` / Ctrl+click）→ `actionVerify.newTabs`（`tabId/url/title/windowId/active`）+ `newTabWarning`；下一步不传 `tab_id` 可能落到新标签，显式指定或先 `tab_manage(list)`。
 5. **失败时**：读 `error` / `note` / `warning` / `actionVerify` / `clickHint`，不要盲目重试有副作用的动作（超时提示会说明 `mayHaveExecuted`）。
 
 ## 4. 常用场景速查
@@ -64,7 +66,7 @@ description: 用 Fush Vue MCP 在真实 Edge 浏览器里做 Web 安全测试 / 
 ### 4.1 同源 iframe
 - `real_click` / `click_element` / `real_type` / `fill_input` / `select_option` / `real_hover(ref)` / `scroll_page(selector)` / `wait_for_selector` 均自动跨同源 iframe（≤3 层）；回包含 `inFrame` + `framePath`（如 `#fr`）。
 - 跨域 iframe 读不到 → 会明确警告（`frameWarning` / `crossOrigin`），不要当成功。
-- `wait_for_selector`：`state: visible|hidden|detached`；`text=` 模式也覆盖同源 iframe（`textGone` 表示文本消失）。
+- `wait_for_selector`：`state: visible|hidden|detached`；`text=` 模式也覆盖同源 iframe（`textGone` 表示文本消失）。 V4.9.51d：`timeout` 最大 **15000ms**（超出被 schema 拒绝；更长请循环调用 / 用 wait_for_response / observe）。
 
 ### 4.2 下拉选择
 - 原生 `<select>`：`select_option(selector/ref, value|label)`——精确 → 忽略大小写精确 → label 包含唯一；触发 `input`/`change` 兼容 Vue v-model。
@@ -133,6 +135,12 @@ description: 用 Fush Vue MCP 在真实 Edge 浏览器里做 Web 安全测试 / 
 - 连续文本/中文/粘贴文本仍用 `real_type`（`Input.insertText` 支持非 ASCII）；IME 组合输入、F1–F12 等未适配。
 - `press_key` 是 **legacy 合成 KeyboardEvent**（isTrusted=false）：只触发页面 JS 监听器，不执行全选/复制等默认行为；新代码一律用 `real_key`。
 
+### 4.12 等待 / 就绪 / 修饰键（V4.9.51d）
+
+- **`wait_for_response`**：默认回看调用前 **3s**（`lookback_ms` 默认 3000；显式 `since_ms` 优先，`lookback_ms:0` 严格调用时刻）；回 `sinceUsed` / `matchedBeforeCall`。命中未完成时 `next` 会给出 `wait_completed:true` 或 `since_ms`；`wait_completed:true` 盯同一 `requestId` 等到 `completed:true`（到 timeout 仍返回 `matched:true` + `completed:false` + `timedOutOnCompleted`）。推荐「`real_click` → `wait_for_response`」直接连用，不再需要 sleep/手动 since。
+- **等元素**：`click_element` / `fill_input` / `select_option` 的 selector 路径新增 `wait`（默认 1500ms，0=不等待）——SPA 晚出现的弹层/输入框/下拉不必先手工 wait_for_selector；ref/坐标路径不等待。`wait_for_selector.timeout` 最大 15000ms。
+- **就绪信号**：`new_tab` 新增 `wait`（默认 0 异步；推荐 5000–10000，回 `status`/`loaded`/`stillLoading`/`waitedMs`）；`refresh_page` 默认等加载完成（`wait` 默认 10000），回 `loaded`/`stillLoading`/`status`/`waitedMs`；`get_page_info` 回 `status`（loading/complete）与 `pendingUrl`（显式 tab_id 的 pending 标签也给最小就绪信息）。
+- **`auto_fill_form` 为 legacy**：新代码用 `fill_input` / `select_option`；现实现 native setter + input/change + 逐项回读，回 `filled`/`failed`/`notFound`（password 仅 `valueMasked`/`valueLength`），有未命中/回读不一致/非 input 时 `success:false`。
 ## 5. 安全边界与证据纪律
 
 - 工具返回值里的 `warning` / `clickWillMissWarning` / `occlusionWarning` / `outOfViewportWarning` / `frameWarning` / `note` 是**证据**，不是噪音——出报告前逐条核对。
@@ -157,4 +165,4 @@ description: 用 Fush Vue MCP 在真实 Edge 浏览器里做 Web 安全测试 / 
 - **弹窗**：`handle_dialog` 仅长驻会话有效；动作触发弹窗请用 `on_dialog`；prompt 之外的自定义对话框（HTML modal / `showModal`）不是 JS 对话框，按普通 DOM 处理；`beforeunload` 未专门验证。
 - **文件选择器**：仅拦截 `input.click()`/`showPicker()` 型选择器；纯 JS 构造 `File` 的上传组件不支持；`get_downloads` 仍只读。
 - **键盘**：`real_key` 不覆盖 IME 组合、F1–F12、多媒体键；`press_key` 为合成 legacy（无浏览器默认行为）。**多选**：ARIA 多选追加式、未在 Element Plus/AntD 多选真机验证；原生 multiple 一次替换选中集。**shadow**：closed shadow root 不可见；`select_option(selector)` 不穿透；`take_a11y_snapshot` 可见 open shadow 节点但 clickable 扫描段可能不列 shadow 元素（用 ref）。
-- 更多未做项与后续触发条件见仓库更新日志与公开 `CHANGELOG.public.md` 的边界说明。
+- 更多未做项与后续触发条件见 `docs/research-browser-mcp-2026-12.md` §4.11 / §4.12 / §4.13 / §7。

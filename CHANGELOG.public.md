@@ -20,6 +20,14 @@
 - **doctor / get_page_info**：doctor 新增 `node-version`、`native-host`（2/2 + manifest path，PowerShell 避免中文路径乱码）、`auth` 鉴权姿态（默认匿名 warn，可选 `ADB_HTTP_TOKEN` / `ADB_WS_TOKEN`）；`get_page_info` 新增 `windowId` / `windowFocused`。
 - **安装与文档**：修 `install-native-launcher.bat --generate-only` 的 `: was unexpected at this time.`，新增 `--quiet` / `--uninstall` / 回读；README 徽章 104、教程与 Release 下载说明、`SECURITY.md` 可选鉴权。
 
+### 🛠 2026-12-18 同版本修复 · 浏览器操作实用性（下载包已更新）
+
+> 仍为 **v4.9.51**；下载包已原地替换，下载地址不变。
+
+- **等待**：`wait_for_response` 默认回看 3 秒（`lookback_ms`）；未完成可 `wait_completed:true` 等它完成；`next` 给出正确复调参数。`click_element`/`fill_input`/`select_option` 新增 `wait`（默认 2 秒）等晚出现的元素；`wait_for_selector` timeout 上限 15000ms。
+- **就绪信号**：`new_tab` 可传 `wait` 等加载完成；`refresh_page` 默认等加载完成；`get_page_info` 新增 `status`（loading/complete），pending 标签也能读最小就绪信息。
+- **动作回执**：`real_click`/`click_element`/`real_drag`/`mouse_control` 支持 `modifiers`（Ctrl+click 开新标签等）；动作打开新标签会回 `actionVerify.newTabs` / `newTabWarning`。
+- **`auto_fill_form` 标 legacy**：请用 `fill_input`/`select_option`；旧入口已改用 native setter + 逐项回读，未命中/回读不一致如实失败，密码不回显。
 ### 🧭 交互层大补全
 
 - **快照**：a11y 快照补全 clickable（cursor:pointer / onclick / shadow 卡片也能拿到 ref），新增 `diff` 增量与 `query` 检索
