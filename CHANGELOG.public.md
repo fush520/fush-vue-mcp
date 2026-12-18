@@ -10,27 +10,15 @@
 
 > 本版合并了工作区 4.9.49–4.9.51c 的全部改动：工具数 **100 → 104**，重点补强交互层与操作面。
 
-### 🛠 2026-12-17 同版本重打包（下载包已更新）
+### 🛠 2026-12-18 同版本修复（下载包已更新）
 
-版本号仍为 **v4.9.51**（不另发新版），Release 资产已替换为修复后的构建、下载地址不变。修复 CDP 层全量审计确认的 13 项缺陷：导航后重放双点、长驻 debug 会话 geolocation shim 泄漏、右键/中键位掩码、iframe 合成点击 realm/domMutations、real_drag altPoint、ref 参数透传、smooth 滚动 hover、real_type 键码、同 tab 并行点击、iframe padding 等。
+> 仍为 **v4.9.51**；下载包已原地替换，下载地址不变。
 
-### 🛠 2026-12-18 同版本补充修复（下载包已更新）
-
-版本号仍为 **v4.9.51**（不另发新版），Release 资产再次原地替换、下载地址不变。
-
-- **`execute_script` 超时**：修正 `withDebugger` 外层 20s 先于内层 25s 触发的问题——旧包在 20s 报错后页面脚本仍会继续执行；现在 25s 内层先到（21s 脚本可成功）。Chrome 扩展 debugger 无权 `Runtime.terminateExecution`，超时无法强杀 await 中的脚本；文案如实说明“脚本可能仍在继续、副作用未知、不要自动重试”，并建议长任务改用 `script_job`。
-- **`doctor`**：新增 `node-version`（>=18）与 `native-host` 注册检查（PowerShell 读 HKCU 避免中文路径乱码；要求 Edge+Chrome 2/2 匹配且 manifest path 有效），`server.node` 回显。
-- **`get_page_info`**：新增 `windowId` / `windowFocused`（与 `tab_manage` 同口径）。
-- **文档**：README 工具徽章 100→104；codex 教程更新为 4.9.51 / 104 个工具；trae / qoder 补上 Release 下载说明。
-- **`install-native-launcher.bat`**：修 `--generate-only` 的 `: was unexpected at this time.`（exit 255）；新增 `--quiet`、`--uninstall` 与注册后回读校验。
-
-### 🛠 2026-12-18 同版本补充修复（续：慢路径 + 鉴权姿态）
-
-版本号仍为 **v4.9.51**；下载包已再次原地替换、下载地址不变。
-
-- **内部 CDP 慢路径超时**：`adbExecuteScript` 慢路径的 25s 内层超时撞 20s 外层 → 改为内层 18s / 外层 20s（总预算不增、仍低于服务端默认 30s）；不再调用已被 Chrome 拒绝的 `Runtime.terminateExecution`，超时文案如实说明“脚本可能仍在继续、副作用未知、不要自动重试”。
-- **`doctor` 鉴权姿态**：新增 `auth` 检查（warn，不阻断）——提示 `ADB_HTTP_TOKEN` / `ADB_WS_TOKEN` 是否启用；默认匿名时明确“仅本机回环 + Host/Origin 校验，本机其他进程可直连”。
-- **`SECURITY.md`**：新增“本地信任模型与可选鉴权”一节，说明 HTTP Bearer Token / WS Token 的可选启用方式（默认保持匿名以兼容旧客户端）；README 注意事项同步提示。
+- **超时**：`execute_script` 25s 内层 / 29s 外层 / 服务端 60s（修 20s 外层抢先截断 21s 脚本）；`adbExecuteScript` 慢路径 18s 内层 / 20s 外层（原 25s 撞 20s）；不再调用被 Chrome 拒绝的 `Runtime.terminateExecution`，超时如实说明“脚本可能仍在继续、不要自动重试”，长任务用 `script_job`。
+- **点击 / 拖拽**：导航后不再二次点击；右键/中键 `buttons` 位掩码正确；iframe 合成点击与 `real_drag` 遮挡候选点、`real_click(ref)` 透传、`real_hover(ref)` smooth 滚动、`real_type` 键码、同 tab 并行点击等修复。
+- **emulate**：`geolocation reset` 不再残留 page-shim，权限按 origin 回滚。
+- **doctor / get_page_info**：doctor 新增 `node-version`、`native-host`（2/2 + manifest path，PowerShell 避免中文路径乱码）、`auth` 鉴权姿态（默认匿名 warn，可选 `ADB_HTTP_TOKEN` / `ADB_WS_TOKEN`）；`get_page_info` 新增 `windowId` / `windowFocused`。
+- **安装与文档**：修 `install-native-launcher.bat --generate-only` 的 `: was unexpected at this time.`，新增 `--quiet` / `--uninstall` / 回读；README 徽章 104、教程与 Release 下载说明、`SECURITY.md` 可选鉴权。
 
 ### 🧭 交互层大补全
 
