@@ -100,7 +100,7 @@ description: 用 Fush Vue MCP 在真实 Edge 浏览器里做 Web 安全测试 / 
 - 短脚本仍用 `execute_script`；需要执行证据时用带 `withMeta` 语义的返回（`executedOn`）。
 
 ### 4.6 诊断与排障
-- 先 `doctor`：服务版本/pid/工具面（caps/slim）、Node 版本、浏览器 WS、扩展版本与权限（含 `downloads`）、标签页、`ADB_FILE_ROOT`、native host 注册状态、problems/warnings/hints。
+- 先 `doctor`：服务版本/pid/工具面（caps/slim）、Node 版本、浏览器 WS、扩展版本与权限（含 `downloads`）、标签页、`ADB_FILE_ROOT`、native host 注册状态、`auth` 鉴权姿态（默认匿名 warn，可选 `ADB_HTTP_TOKEN`/`ADB_WS_TOKEN` 收紧，见 SECURITY.md）、problems/warnings/hints。
 - 常见：版本不一致 → build → 重启服务 → `reload_extension`；`get_downloads` 报缺权限 → 重载扩展并确认 `manifest.permissions` 含 `downloads`；文件被 `ADB_FILE_ROOT 拒绝` → 改写到允许根目录内。
 - `console_log`：`action=start` 同时注入同源 iframe；`read` 聚合并给 iframe 日志标 `frame`；`clear` 一起清。
 

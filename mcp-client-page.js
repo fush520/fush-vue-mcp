@@ -977,8 +977,11 @@ function withHardTimeout(promise, ms, message) {
 // toString+args 注入与原生序列化语义等价），返回值包装回 InjectionResult[] 形态。
 // 原生调用仅剩 2 处有意保留：probeTabAlive 活性探测（设计不碰 debugger）、本代理内部快路径。
 // 局限声明：慢路径 ISOLATED 调用点（anonFetch）在页面主世界执行——anonFetch 调用方 catch 后
-// 走 SW fetch 兜底，不依赖慢路径结果；慢路径 Runtime.evaluate 包 25s 硬超时 + terminateExecution
-// （与 executeScript 封装 MAIN 路径同款，防挂死占住调试计数——审计 M2）。
+// 走 SW fetch 兜底，不依赖慢路径结果。V4.9.51h（2026-12-18 续）：慢路径 Runtime.evaluate 内层 18s
+// 硬超时 < withDebugger 外层 20s（内层先到、如实提示；总预算不高于旧外层 20s，且 < 服务端 30s 默认）。
+// Chrome 扩展 debugger 无权 Runtime.terminateExecution（-32000 untrusted），不再尝试，只停止等待。
+const ADB_EXEC_SLOW_TIMEOUT_MS = 18000;
+const ADB_EXEC_SLOW_DEBUGGER_TIMEOUT_MS = 20000;
 async function adbExecuteScript(opts) {
     // S3（bug-hunt 2026-10-13）：提前持有快路径 promise——withHardTimeout 只 clearTimeout、**不取消**
     // 已在飞的注入；超时后若慢路径命中"双执行令牌"的输家标记，需回头等它落地（唯一能拿到真实结果的来源）。
@@ -1071,10 +1074,13 @@ async function adbExecuteScript(opts) {
                     returnByValue: true,
                     awaitPromise: true,
                     userGesture: true
-                }), 25000, 'CDP 代理执行超时（页面内 25s 未返回）');
+                }), ADB_EXEC_SLOW_TIMEOUT_MS, 'CDP 代理执行超时（页面内 18s 未返回）');
             } catch (e3) {
-                // 超时后终止页面内仍在跑的执行，防幽灵任务占住调试计数（审计 M2）
-                try { await cdpSend(tabId, 'Runtime.terminateExecution'); } catch (e4) { /* 已结束或宿主不支持 */ }
+                // 2026-12-18 实测：Chrome 拒绝扩展调 Runtime.terminateExecution（-32000 untrusted）——
+                // 不再做无效调用；时间到只停止等待，并如实告知脚本可能仍在页面内继续。
+                if (/CDP 代理执行超时/.test(String((e3 && e3.message) || e3))) {
+                    throw new Error('CDP 代理执行超时（18s，页面内 await 未返回）——已停止等待；Chrome 扩展无权强制终止页面内脚本，脚本可能仍在后台继续，副作用状态未知。不要自动重试，先检查页面状态（必要时 refresh_page 或关闭标签）；长任务改用 script_job 或拆分调用。');
+                }
                 throw e3;
             }
             let payload;
@@ -1094,6 +1100,9 @@ async function adbExecuteScript(opts) {
                 }
             }
             return [{ result: v, frameId: 0 }];
+        }, {
+            cmdTimeoutMs: ADB_EXEC_SLOW_DEBUGGER_TIMEOUT_MS,
+            cmdTimeoutMessage: 'CDP 代理执行外层超时（20s）——内层 18s 超时未按时返回；脚本可能仍在页面内继续，副作用状态未知，不要自动重试；先检查页面状态（必要时 refresh_page 或关闭标签）'
         });
     }
 }

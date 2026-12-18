@@ -174,6 +174,13 @@ register_debug_tools(server);
             } else {
                 add("file-root", "info", true, "未设置 ADB_FILE_ROOT（file_path 无白名单限制——默认兼容旧行为；防提示注入建议设置）");
             }
+            // V4.9.51h（2026-12-18 续）：鉴权姿态（可选 token；默认匿名兼容旧客户端）——只提示不阻断
+            const httpAuthOn = !!String(process.env.ADB_HTTP_TOKEN || "").trim();
+            const wsAuthOn = !!String(process.env.ADB_WS_TOKEN || "").trim();
+            const authOn = httpAuthOn && wsAuthOn;
+            add("auth", "warn", authOn,
+                authOn ? "HTTP Bearer Token + WS Token 已启用"
+                    : `${httpAuthOn ? "HTTP Token 已启用" : "HTTP /mcp 未设 ADB_HTTP_TOKEN（匿名可调）"}；${wsAuthOn ? "WS Token 已启用" : "WS 桥未设 ADB_WS_TOKEN（匿名可连）"}——仅本机回环 + Host/Origin 校验，本机其他进程可直连。可选收紧：设 ADB_HTTP_TOKEN（客户端加 Authorization: Bearer <token>）与 ADB_WS_TOKEN（扩展 storage.local.adb_ws_token 同值）后重启服务/重连；详见 SECURITY.md。默认保持匿名以兼容旧客户端`);
             add("tool-surface", "info", true, toolSurfaceInfo ? `${toolSurfaceInfo.registered}/${toolSurfaceInfo.total} 工具（caps=${toolSurfaceInfo.caps || "all"}${toolSurfaceInfo.slim ? `，slim=on（工具描述 ${toolSurfaceInfo.slimmed} + 参数描述 ${toolSurfaceInfo.paramsSlimmed} 压缩）` : ""}）` : "工具面信息尚未初始化（尚无 MCP 会话）");
             // V4.9.51（2026-12-18）：native launcher 注册体检（仅 Windows；缺失只 warn，不影响手动启动）
             if (process.platform === "win32") {
@@ -206,7 +213,7 @@ register_debug_tools(server);
                 add("native-host", "info", true, "非 Windows：native launcher 仅 Windows 实现（服务端仍可手动启动）");
             }
             return {
-                content: [{ type: "text", text: JSON.stringify({ ok, version: SERVER_VERSION, server: serverInfo, extension: (ext && !ext.error) ? ext : { error: (ext && ext.error) || null }, fileRoot, checks, problems, warnings, hints: problems.length ? ["按 problems 逐项修复后重跑 doctor；版本不一致时先 build → 重启服务 → reload_extension"] : warnings.length ? ["无失败项，但有 warnings → 按 warnings 逐项检查（native host / downloads 权限 / 版本匹配等）；其余正常"] : ["一切正常；若单个工具异常，看该工具返回体中的 note/warning/actionVerify"] }, null, 1) }]
+                content: [{ type: "text", text: JSON.stringify({ ok, version: SERVER_VERSION, server: serverInfo, extension: (ext && !ext.error) ? ext : { error: (ext && ext.error) || null }, fileRoot, checks, problems, warnings, hints: problems.length ? ["按 problems 逐项修复后重跑 doctor；版本不一致时先 build → 重启服务 → reload_extension"] : warnings.length ? ["无失败项，但有 warnings → 按 warnings 逐项检查（auth 鉴权 / native host / downloads 权限 / 版本匹配等）；其余正常"] : ["一切正常；若单个工具异常，看该工具返回体中的 note/warning/actionVerify"] }, null, 1) }]
             };
         }
     );

@@ -61,6 +61,14 @@ Vue 前端逆向 + Web 安全测试工具（Chrome 扩展 + MCP 服务端，104 
 - **文档**：README 工具徽章 100→104；`docs/codex安装教程.md` 更新为 4.9.51 / 104 个工具；trae / qoder 补上 Release 下载说明。
 - **`install-native-launcher.bat`**：修 `--generate-only` 的 `: was unexpected at this time.`（exit 255）；新增 `--quiet`、`--uninstall` 与注册后回读校验。
 
+### 🛠 2026-12-18 同版本补充修复（续：慢路径 + 鉴权姿态）
+
+版本号仍为 **v4.9.51**；下载包已再次原地替换、下载地址不变。
+
+- **内部 CDP 慢路径超时**：`adbExecuteScript` 慢路径的 25s 内层超时撞 20s 外层 → 改为内层 18s / 外层 20s（总预算不增、仍低于服务端默认 30s）；不再调用已被 Chrome 拒绝的 `Runtime.terminateExecution`，超时文案如实说明“脚本可能仍在继续、副作用未知、不要自动重试”。
+- **`doctor` 鉴权姿态**：新增 `auth` 检查（warn，不阻断）——提示 `ADB_HTTP_TOKEN` / `ADB_WS_TOKEN` 是否启用；默认匿名时明确“仅本机回环 + Host/Origin 校验，本机其他进程可直连”。
+- **`SECURITY.md`**：新增“本地信任模型与可选鉴权”一节，说明 HTTP Bearer Token / WS Token 的可选启用方式（默认保持匿名以兼容旧客户端）；README 注意事项同步提示。
+
 ### 下载
 
 文件 | 用途
