@@ -19,6 +19,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { createServer as createHttpServer } from "node:http";
 import { createConnection as netConnect } from "node:net";
+import { execFileSync } from "node:child_process";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -113,7 +114,7 @@ register_debug_tools(server);
     // V4.9.51：doctor 诊断工具（服务端 + 扩展 + 环境一次看全）
     server.tool(
         "doctor",
-        "诊断当前 MCP 服务与浏览器扩展状态（V4.9.51）：服务版本/pid/工具面（--caps/--slim 生效情况）、浏览器 WS 连接、扩展版本与权限/关键 API（downloads 等）、标签页概况、ADB_FILE_ROOT 白名单、已知问题与建议。一次调用排查“为什么工具不生效/版本没更新/权限缺失”",
+        "诊断当前 MCP 服务与浏览器扩展状态（V4.9.51）：服务版本/pid/工具面（--caps/--slim 生效情况）、Node 版本、浏览器 WS 连接、扩展版本与权限/关键 API（downloads 等）、标签页概况、ADB_FILE_ROOT 白名单、native host 注册状态、已知问题与建议。一次调用排查“为什么工具不生效/版本没更新/权限缺失”",
         {
             tab_id: z.number().int().optional().describe("可选：标签页 ID（仅回显，不改变诊断范围）"),
             hostname: z.string().optional().describe("可选：hostname（仅回显，不改变诊断范围）")
@@ -132,10 +133,15 @@ register_debug_tools(server);
             const serverInfo: any = {
                 version: SERVER_VERSION, pid: process.pid, uptimeSec: Math.round(process.uptime()), mode,
                 wsPort: currentPort, httpPort: HTTP_PORT, browserConnected: browserState.connected,
+                node: process.version,
                 activeSessions: httpSessions.size, pendingRequests: pendingRequests.size,
                 toolSurface: toolSurfaceInfo, caps: CAP_SELECTION.caps ? CAP_SELECTION.caps.join(",") : "all", slim: CAP_SELECTION.slim
             };
             add("mcp-server", "info", true, `v${SERVER_VERSION} pid=${process.pid} mode=${mode}`);
+            // V4.9.51（2026-12-18）：环境体检补 Node 版本（package.json engines >=18）
+            const nodeVer = process.versions.node || "未知";
+            const nodeMajor = parseInt(String(nodeVer).split(".")[0], 10) || 0;
+            add("node-version", "warn", nodeMajor >= 18, nodeMajor >= 18 ? `Node ${nodeVer}（要求 >=18）` : `Node ${nodeVer} 低于要求 >=18——请升级 Node`);
             add("browser-ws", "fail", !!browserState.connected, browserState.connected ? `已连接（ws 端口 ${currentPort}）` : `浏览器扩展未连接（ws 端口 ${currentPort}）——确认 Edge 开着、扩展已加载并启用`);
             let ext: any = null;
             try {
@@ -169,6 +175,30 @@ register_debug_tools(server);
                 add("file-root", "info", true, "未设置 ADB_FILE_ROOT（file_path 无白名单限制——默认兼容旧行为；防提示注入建议设置）");
             }
             add("tool-surface", "info", true, toolSurfaceInfo ? `${toolSurfaceInfo.registered}/${toolSurfaceInfo.total} 工具（caps=${toolSurfaceInfo.caps || "all"}${toolSurfaceInfo.slim ? `，slim=on（工具描述 ${toolSurfaceInfo.slimmed} + 参数描述 ${toolSurfaceInfo.paramsSlimmed} 压缩）` : ""}）` : "工具面信息尚未初始化（尚无 MCP 会话）");
+            // V4.9.51（2026-12-18）：native launcher 注册体检（仅 Windows；缺失只 warn，不影响手动启动）
+            if (process.platform === "win32") {
+                const hostJson = path.join(PROJECT_ROOT, "native-messaging-host.json");
+                let hostJsonExists = false; try { hostJsonExists = fs.existsSync(hostJson); } catch { /* 忽略 */ }
+                const targets: Array<[string, string]> = [
+                    ["Edge", "HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.adb.http_launcher"],
+                    ["Chrome", "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.adb.http_launcher"],
+                ];
+                const found: string[] = [];
+                for (const [browser, key] of targets) {
+                    try {
+                        const out = execFileSync("reg", ["query", key, "/ve"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+                        const line = String(out).split(/\r?\n/).find((l) => /REG_SZ/i.test(l)) || "";
+                        const val = line.replace(/^.*?REG_SZ\s+/i, "").trim();
+                        if (val) found.push(val === hostJson ? browser : `${browser}(路径与当前目录不一致)`);
+                    } catch { /* 未注册 */ }
+                }
+                const nativeOk = found.length > 0 && hostJsonExists;
+                add("native-host", "warn", nativeOk,
+                    nativeOk ? `已注册 ${found.length}/2（${found.join("、")}）`
+                        : `未注册 Native Messaging host 或缺少 manifest（已注册: ${found.join("、") || "无"}；native-messaging-host.json: ${hostJsonExists ? "有" : "无"}）——如需“开插件即自动拉起 HTTP 服务”，运行 install-native-launcher.bat；不影响手动启动`);
+            } else {
+                add("native-host", "info", true, "非 Windows：native launcher 仅 Windows 实现（服务端仍可手动启动）");
+            }
             return {
                 content: [{ type: "text", text: JSON.stringify({ ok, version: SERVER_VERSION, server: serverInfo, extension: (ext && !ext.error) ? ext : { error: (ext && ext.error) || null }, fileRoot, checks, problems, warnings, hints: problems.length ? ["按 problems 逐项修复后重跑 doctor；版本不一致时先 build → 重启服务 → reload_extension"] : ["一切正常；若单个工具异常，看该工具返回体中的 note/warning/actionVerify"] }, null, 1) }]
             };

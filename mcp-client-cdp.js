@@ -534,14 +534,18 @@ function cdpTimeoutHint(tabId, phase, ms) {
         + '若该标签处于调试暂停态，先 debug_control({ action: "resume" })。';
 }
 
-async function withDebugger(tabId, fn) {
+async function withDebugger(tabId, fn, opts = {}) {
     // V4.9.9.3（审计 High 修复）：acquire 移入 try——原实现在 try 之外，acquire 抛出时
     // 计数已 +1 却不会走 release（与 cdpAcquire 内部回滚双保险）
     let acquired = false;
     try {
         await withHardTimeout(cdpAcquire(tabId), CDP_ATTACH_TIMEOUT_MS, cdpTimeoutHint(tabId, 'CDP attach', CDP_ATTACH_TIMEOUT_MS));
         acquired = true;
-        return await withHardTimeout(fn(), CDP_CMD_TIMEOUT_MS, cdpTimeoutHint(tabId, 'CDP 命令', CDP_CMD_TIMEOUT_MS));
+        // V4.9.51（2026-12-18 修复）：允许调用方覆盖命令硬超时。execute_script 内层 25s 必须先于外层触发并
+        // 执行 Runtime.terminateExecution；否则外层 20s 先拒绝 → 报错后页面脚本仍在跑（实测 22s 脚本 +23s 完成）。
+        const cmdTimeoutMs = Number(opts && opts.cmdTimeoutMs) || CDP_CMD_TIMEOUT_MS;
+        const cmdTimeoutMessage = (opts && opts.cmdTimeoutMessage) || cdpTimeoutHint(tabId, 'CDP 命令', cmdTimeoutMs);
+        return await withHardTimeout(fn(), cmdTimeoutMs, cmdTimeoutMessage);
     } catch (e) {
         // 超时后 attach 可能仍在飞（withHardTimeout 只丢弃、不取消）→ 尽力清理本标签状态，
         // 避免"计数 +1 永不归零"导致后续所有工具复用一个坏 promise（表现为全站 CDP 工具一起挂）。

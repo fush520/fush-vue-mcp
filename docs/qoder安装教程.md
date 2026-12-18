@@ -26,7 +26,8 @@
 
 ### 方式二：从 Release 下载
 
-> ⚠️ 本项目**尚未发布 Release**——目前只有「方式一：从源码安装」这一条路。
+> ✅ 已发布 Release：到 [Releases](https://github.com/fush520/fush-vue-mcp/releases) 下载最新 `fush-extension-v<版本>.zip`（当前 **v4.9.51**）并解压；
+> 打开 `chrome://extensions/`（Edge 为 `edge://extensions`）→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选择解压出的目录（含 `manifest.json` 的那一层）。
 
 ### 安装 MCP 服务依赖（会自动构建）
 

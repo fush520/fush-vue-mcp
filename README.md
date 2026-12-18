@@ -10,7 +10,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Chrome-Extension-green?logo=googlechrome" alt="Chrome Extension">
   <img src="https://img.shields.io/badge/Version-4.9.51-blue" alt="Version">
-  <img src="https://img.shields.io/badge/MCP-100_Tools-purple" alt="MCP Tools">
+<img src="https://img.shields.io/badge/MCP-104_Tools-purple" alt="MCP Tools">
   <img src="https://img.shields.io/badge/Platform-Windows-0078d4" alt="Platform">
 </p>
 

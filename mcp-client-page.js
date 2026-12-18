@@ -226,6 +226,13 @@ async function getPageInfo(data = {}) {
     const tab = await requireTab(data, true);
 
     try {
+        let focusedWindowId = null;
+        try {
+            if (chrome.windows && typeof chrome.windows.getLastFocused === 'function') {
+                const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+                focusedWindowId = w && typeof w.id === 'number' ? w.id : null;
+            }
+        } catch (e) { /* 取不到则不带该字段（不假报） */ }
         const url = new URL(tab.url);
         const out = {
             url: tab.url,
@@ -236,7 +243,11 @@ async function getPageInfo(data = {}) {
             search: url.search,
             hash: url.hash,
             tabId: tab.id,
-            isActive: !!tab.active // V4.9.9.3（审计）：回退场景可能返回非活动标签——标记供 AI 判断"当前页"语义
+            isActive: !!tab.active, // V4.9.9.3（审计）：回退场景可能返回非活动标签——标记供 AI 判断"当前页"语义
+            // V4.9.51（2026-12-18）：active 是按窗口的（多窗口各有 active 标签）；补 windowId/windowFocused，
+            // 与 tab_manage(list) 同口径，避免多窗口下 get_page_info 的 isActive 歧义。
+            ...(typeof tab.windowId === 'number' ? { windowId: tab.windowId } : {}),
+            ...(focusedWindowId !== null ? { windowFocused: tab.windowId === focusedWindowId } : {})
         };
         // V4.9.46：诊断信息**按需返回**（debug=true）。原实现每次都塞 5 个字段，
         // url/title 等主字段被噪音稀释；只有排障（"为什么抓不到请求"）才需要。
@@ -246,7 +257,8 @@ async function getPageInfo(data = {}) {
         return {
             url: tab.url,
             title: tab.title,
-            tabId: tab.id
+            tabId: tab.id,
+            ...(typeof tab.windowId === 'number' ? { windowId: tab.windowId } : {})
         };
     }
 }
@@ -2000,6 +2012,12 @@ async function waitTabReadyForScript(tabId, timeoutMs = 7000) {
     });
 }
 
+// V4.9.51（2026-12-18 修复）：execute_script 的内层 25s 硬超时必须早于 withDebugger 外层触发，
+// 否则 20s 外层先报 "CDP 命令超时（20s）"、内层 Runtime.terminateExecution 永远到不了 → 报错后脚本继续执行。
+// 外层留 29s（4s 余量给 terminateExecution/返回）；服务端等待 45s（7s 等加载 + 25s 执行 + 余量）。
+const EXECUTE_SCRIPT_TIMEOUT_MS = 25000;
+const EXECUTE_SCRIPT_DEBUGGER_TIMEOUT_MS = 29000;
+
 // 执行脚本
 async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta = false }) {
     let tab = await requireTab({ tabId, hostname });
@@ -2024,8 +2042,9 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta =
             // 注入 `await new Promise(()=>{})`（等事件/条件满足的测试代码很常见）会让 evaluate
             // 永不返回 → withDebugger 的 finally 永不执行 → 该 tab 的 CDP 计数永久 +1；
             // 用户点掉调试横幅后 onDetach 只回收 debugSessionTabs 那一份，**幽灵计数无任何回收路径**
-            // （调试横幅常驻，每次挂起注入再累加一次）。此处加硬超时，并在超时后终止页面内执行。
-            // 25s 略早于服务端 30s，保证调用方拿到的是这条明确原因而非笼统的服务端超时
+            // （调试横幅常驻，每次挂起注入再累加一次）。此处加硬超时（25s）；Chrome 扩展 debugger 无权
+            // Runtime.terminateExecution（-32000 untrusted），超时后无法强制终止 await 中的脚本 → 文案如实提示。
+            // 25s 内层 < 29s withDebugger 外层 < 45s 服务端，保证调用方拿到明确原因而不是笼统超时
             let r;
             try {
                 r = await withHardTimeout(cdpSend(tab.id, 'Runtime.evaluate', {
@@ -2033,10 +2052,12 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta =
                     returnByValue: true,
                     awaitPromise: true,
                     userGesture: true
-                }), 25000, '代码执行超时（页面内 await 未返回，例如 await new Promise(()=>{})）——已终止等待并释放调试计数');
+                }), EXECUTE_SCRIPT_TIMEOUT_MS, '代码执行超时（页面内 await 未返回，例如 await new Promise(()=>{})）');
             } catch (e) {
-                // 超时后主动终止页面内仍在跑的执行，避免那个 await 一直挂着
-                try { await cdpSend(tab.id, 'Runtime.terminateExecution'); } catch (e2) { /* 已结束或宿主不支持则忽略 */ }
+                // 2026-12-18 实测：Chrome 拒绝扩展调 Runtime.terminateExecution（-32000: not allowed for untrusted clients），
+                // Runtime.evaluate 的 timeout 对 awaitPromise 也不生效；扩展侧无法可靠终止正在 await 的页面脚本。
+                // 所以不再谎称"已终止"——明确告知脚本可能仍在继续 + 禁止自动重试 + 长任务用 script_job。
+                const isTimeout = /代码执行超时/.test(String((e && e.message) || e));
                 // 2026-10-13（某在线学习平台实站驱动）：页面导航/加载中时，注入执行上下文已随旧页面销毁——
                 // 表现为超时或 "Cannot read properties of null" 类错误，AI 无从判断原因。
                 // 从扩展侧 API 取 tab status（纯扩展调用，不注入页面，导航中也能用）给出可读提示
@@ -2047,6 +2068,9 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta =
                         navHint = '当前标签页正在导航/加载中（tab status=loading）——执行上下文可能已随旧页面销毁，建议等待加载完成（2-3 秒或先 wait_for_selector）后重试';
                     }
                 } catch (e3) { /* tabs.get 失败（tab 已关等）则不加提示 */ }
+                if (isTimeout) {
+                    throw new Error(`${navHint ? navHint + '。' : ''}代码执行超时（25s，页面内 await 未返回，例如 await new Promise(()=>{})）——已停止等待并释放调试计数；但浏览器禁止扩展强制终止页面内执行，脚本可能仍在后台继续，副作用状态未知。不要自动重试，先检查页面状态（必要时 refresh_page 或关闭标签终止）。长任务请改用 script_job（start/get/cancel，不受 25s 限制；页面刷新/导航会丢 job）。`);
+                }
                 throw navHint ? new Error(`${navHint}。原错误：${(e && e.message) || e}`) : e;
             }
             let payload;
@@ -2079,6 +2103,9 @@ async function executeScript({ code, world = 'MAIN', tabId, hostname, withMeta =
                 };
             }
             return payload.__value;
+        }, {
+            cmdTimeoutMs: EXECUTE_SCRIPT_DEBUGGER_TIMEOUT_MS,
+            cmdTimeoutMessage: 'execute_script 外层调试超时（29s）——内层 25s 超时未按时返回；副作用状态未知，不要自动重试，先检查页面状态；长任务请改用 script_job。'
         });
     }
 

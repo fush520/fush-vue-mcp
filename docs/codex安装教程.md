@@ -17,7 +17,7 @@
 
 <p align="center">
     <img src="https://img.shields.io/badge/Chrome-Extension-green?logo=googlechrome" alt="Chrome Extension">
-  <img src="https://img.shields.io/badge/Version-4.9.44-blue" alt="Version">
+  <img src="https://img.shields.io/badge/Version-4.9.51-blue" alt="Version">
   <a href="../LICENSE.md"><img src="https://img.shields.io/badge/License-See_LICENSE.md-lightgrey" alt="License"></a>
 </p>
 
@@ -115,7 +115,7 @@ Fush Vue MCP 是一款专为前端 JavaScript 逆向工程和渗透测试设计�
 **MCP 功能：**
 - 🔌 与 Codex AI / Claude / Trae 等编辑器无缝集成
 - 🌍 全局操作模式：通过页面标题匹配操作任意标签页
-- 🛠️ 91 个专用工具：页面分析、网络监控、加密捕获、请求头管理等
+- 🛠️ 104 个专用工具：页面分析、网络监控、加密捕获、请求头管理等
 
 ---
 
